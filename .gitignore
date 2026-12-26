@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local runtime state & private user data (never commit!)
+sync_state.json
+examples/sync_state.json
+*.json.tmp
+data.json
+.env
+.env.*
+
+# User-supplied local sprite packs / copyrighted assets
+assets/pet_*.png
+assets/pet_*.webp
+assets/pet_*.gif
+pets_local/

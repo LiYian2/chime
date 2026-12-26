@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a reproducible bug in Chime
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit
+      placeholder: v0.1.0 or commit SHA
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps
+      description: Please remove any personal paths, tokens, or account details before submitting.
+    validations:
+      required: true

@@ -1,0 +1,13 @@
+[package]
+name = "chime-desktop"
+description = "Lightweight CPU-rendered desktop companion (CPUI) for Chime: todos, A-share/ETF alerts, and Petdex sprites."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chime-core = { path = "../chime-core" }
+cpui = "0.4.3"
+serde_json = "1"
