@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
 
 // Shift the instant before extracting date/time. Never rely on the host's TZ.
-fn shanghai(ms: i64) -> Option<NaiveDateTime> {
+pub(crate) fn shanghai(ms: i64) -> Option<NaiveDateTime> {
     let local = DateTime::<Utc>::from_timestamp_millis(ms.checked_add(8 * 3_600_000)?)?;
     (1..=9999)
         .contains(&local.year())
@@ -91,6 +91,28 @@ impl Calendar {
         Ok(self)
     }
 
+    pub(crate) fn trading_day(&self, day: NaiveDate) -> bool {
+        self.years.contains(&day.year())
+            && day.weekday().number_from_monday() <= 5
+            && !self.closed.contains(&day)
+    }
+
+    pub(crate) fn previous_day(&self, mut day: NaiveDate) -> Option<NaiveDate> {
+        loop {
+            day = day.pred_opt()?;
+            if !self.years.contains(&day.year()) {
+                return None;
+            }
+            if self.trading_day(day) {
+                return Some(day);
+            }
+        }
+    }
+
+    pub(crate) fn final_print(&self, ms: i64) -> bool {
+        matches!(self.phase(ms), Phase::Final)
+    }
+
     fn phase(&self, ms: i64) -> Phase {
         let Some(t) = shanghai(ms) else {
             return Phase::Invalid;
@@ -98,7 +120,7 @@ impl Calendar {
         if !self.years.contains(&t.year()) {
             return Phase::Missing;
         }
-        if t.weekday().number_from_monday() > 5 || self.closed.contains(&t.date()) {
+        if !self.trading_day(t.date()) {
             return Phase::Closed;
         }
         match (t.hour(), t.minute(), t.second()) {

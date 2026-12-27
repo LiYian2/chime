@@ -13,6 +13,9 @@ pub struct Quote {
     pub symbol: String,
     pub name: String,
     pub price: f64,
+    pub open: f64,
+    /// May be adjusted by the exchange. Never substitute the current trade.
+    pub previous_close: Option<f64>,
     pub at_ms: i64,
     pub source: String,
 }
@@ -76,7 +79,7 @@ impl Provider {
         };
         let (left, right) = text.trim().split_once("=\"")?;
         let payload = right.strip_suffix('"')?;
-        let (symbol, name, price, at_ms, source) = match self {
+        let (symbol, name, price, open, previous_close, at_ms, source) = match self {
             Self::Tencent => {
                 let symbol = left.strip_prefix("v_")?;
                 let f: Vec<_> = payload.split('~').collect();
@@ -90,12 +93,13 @@ impl Provider {
                 {
                     return None;
                 }
-                positive(f[5])?;
                 positive(f[6])?;
                 (
                     symbol,
                     f[1],
                     f[3],
+                    positive(f[5])?,
+                    positive(f[4]),
                     timestamp(f[30], "%Y%m%d%H%M%S")?,
                     "tencent",
                 )
@@ -106,10 +110,17 @@ impl Provider {
                 if f.len() < 33 || f[32] != "00" {
                     return None;
                 }
-                positive(f[1])?;
                 positive(f[8])?;
                 let at_ms = timestamp(&format!("{} {}", f[30], f[31]), "%Y-%m-%d %H:%M:%S")?;
-                (symbol, f[0], f[3], at_ms, "sina")
+                (
+                    symbol,
+                    f[0],
+                    f[3],
+                    positive(f[1])?,
+                    positive(f[2]),
+                    at_ms,
+                    "sina",
+                )
             }
         };
         let name = name.trim();
@@ -125,6 +136,8 @@ impl Provider {
             symbol: symbol.into(),
             name: name.into(),
             price: positive(price)?,
+            open,
+            previous_close,
             at_ms,
             source: source.into(),
         })
@@ -494,6 +507,44 @@ mod tests {
     }
 
     #[test]
+    fn both_sources_preserve_open_and_reference_without_fabricating_a_missing_close() {
+        for (p, raw, open, reference) in [
+            (Provider::Tencent, ETF, 4.002, 4.006),
+            (Provider::Sina, SINA, 2.247, 2.255),
+        ] {
+            let symbols = if p == Provider::Tencent {
+                "sh510300"
+            } else {
+                "sz159915"
+            };
+            let read = |s: &str| {
+                fetch_with(
+                    &[symbols.into()],
+                    |_| true,
+                    |provider, _| {
+                        Ok(if provider == p {
+                            s.as_bytes().to_vec()
+                        } else {
+                            vec![]
+                        })
+                    },
+                )
+                .unwrap()
+                .remove(0)
+            };
+            let q = read(raw);
+            let row = serde_json::to_value(&q).unwrap();
+            assert_eq!(row["open"], open);
+            assert_eq!(row["previous_close"], reference);
+            assert!(
+                serde_json::to_value(read(&raw.replace(&reference.to_string(), "0"))).unwrap()
+                    ["previous_close"]
+                    .is_null()
+            );
+        }
+    }
+
+    #[test]
     fn a_valid_batch_preserves_provider_time_price_and_chinese_name() {
         let symbols = ["sh510300".to_string(), "sh510300".to_string()];
         let (encoded, _, _) = encoding_rs::GBK.encode(ETF);
@@ -512,6 +563,8 @@ mod tests {
                 symbol: "sh510300".into(),
                 name: "沪深300ETF".into(),
                 price: 3.978,
+                open: 4.002,
+                previous_close: Some(4.006),
                 at_ms: AT,
                 source: "tencent".into(),
             }])

@@ -7,7 +7,9 @@ use crate::{
     quotes::{self, Quote},
     workspace::{Desk, Workspace},
 };
-use chime_core::{format_price, PriceSignal, PriceStage, StockAlertRecord as Rule};
+use chime_core::{format_price, PriceReview, PriceSignal, PriceStage, StockAlertRecord as Rule};
+mod closes;
+use closes::Closes;
 use cpui::Waker;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +22,24 @@ const PERIOD: i64 = 10_000;
 // One whole polling period, a provider fallback, and a sync round trip.
 const GRACE: i64 = 24_000;
 pub const SYSTEM_ID: &str = "chime-price";
+pub const REVIEW: &str = "疑似除权/异常波动，请核对目标价";
+
+fn review(q: &Quote, close: Option<f64>) -> Option<PriceReview> {
+    let changed = |a: f64, b: f64, tolerance: f64| (a - b).abs() / b + 1e-12 >= tolerance;
+    if let (Some(previous), Some(close)) = (q.previous_close, close) {
+        if changed(previous, close, 0.01) {
+            return Some(PriceReview::ReferenceShift);
+        }
+    }
+    let previous = q.previous_close.or(close)?;
+    if changed(q.open, previous, 0.05) {
+        Some(PriceReview::OpeningGap)
+    } else if changed(q.price, previous, 0.05) {
+        Some(PriceReview::LargeMove)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
@@ -36,6 +56,7 @@ struct Candidate {
     target: f64,
     version: Option<String>,
     quote: Quote,
+    review: Option<PriceReview>,
     seen: i64,
 }
 impl Candidate {
@@ -49,7 +70,9 @@ impl Candidate {
         {
             return None;
         }
-        rule.next_signal(q.price, q.at_ms, &q.source, now)
+        let mut signal = rule.next_signal(q.price, q.at_ms, &q.source, now)?;
+        signal.review = self.review;
+        Some(signal)
     }
     fn due(&self, rule: &Rule, session: &Calendar, role: Role, now: i64) -> i64 {
         let target = match role {
@@ -69,6 +92,7 @@ impl Candidate {
 #[derive(Default)]
 struct Book {
     pending: BTreeMap<String, Candidate>,
+    closes: Closes,
 }
 
 /// One notification represents all levels in a batch, but each price level
@@ -85,6 +109,15 @@ impl Delivery {
         let mut ids = Vec::new();
         for (r, s) in hits {
             ids.push(r.id.clone());
+            if s.review.is_some() {
+                labels.push(format!(
+                    "{} 现价 {} · 目标 {}",
+                    r.code,
+                    format_price(s.price, &r.code),
+                    format_price(r.target_price, &r.code)
+                ));
+                continue;
+            }
             let stage = match s.stage {
                 PriceStage::Near => "接近",
                 PriceStage::Reached if s.price == r.target_price => "已到",
@@ -97,7 +130,9 @@ impl Delivery {
                 format_price(r.target_price, &r.code)
             ));
         }
-        let title = if labels.len() == 1 {
+        let title = if hits.iter().any(|(_, s)| s.review.is_some()) {
+            REVIEW.into()
+        } else if labels.len() == 1 {
             let (r, s) = &hits[0];
             format!(
                 "{}  ·  {}",
@@ -122,9 +157,13 @@ impl Delivery {
 
 impl Book {
     fn observe(&mut self, w: &Workspace, session: &Calendar, q: &Quote, now: i64) {
+        if session.final_print(q.at_ms) && q.at_ms <= now.saturating_add(5000) {
+            self.closes.remember(q);
+        }
         if !session.fresh(now, q.at_ms) {
             return;
         }
+        let reason = review(q, self.closes.previous(session, &q.symbol, now));
         for r in w.alerts.iter().filter(|r| r.market_symbol == q.symbol) {
             let Some(signal) = r.next_signal(q.price, q.at_ms, &q.source, now) else {
                 // Retain a witnessed first crossing even if it was brief.
@@ -143,6 +182,7 @@ impl Book {
                 version: r.target_version.clone(),
                 direction: r.direction,
                 quote: q.clone(),
+                review: reason,
                 seen: now,
             };
             if let Some(prev) = self.pending.get(&r.id) {
@@ -151,6 +191,7 @@ impl Book {
                         continue;
                     }
                     next.seen = prev.seen;
+                    next.review = next.review.max(prev.review);
                 }
             }
             self.pending.insert(r.id.clone(), next);
@@ -273,7 +314,10 @@ impl Market {
     pub fn new(dir: &Path) -> Self {
         Self {
             session: calendar(dir),
-            book: Book::default(),
+            book: Book {
+                closes: Closes::load(dir),
+                ..Default::default()
+            },
             worker: None,
             watch: Vec::new(),
             known_revision: None,
@@ -323,12 +367,18 @@ impl Market {
                 .filter(|r| r.active_at(now))
                 .filter_map(|r| r.expires_at_ms)
                 .min();
-            if self.watch != symbols {
+            if self.watch != symbols || (self.watch.is_empty() && self.book.closes.has_data()) {
                 self.watch = symbols;
+                self.book.closes.retain(&self.watch);
                 self.worker = None;
                 self.next = 0;
                 self.failures = 0;
-                self.error = None;
+                self.error = self
+                    .book
+                    .closes
+                    .save()
+                    .err()
+                    .map(|_| "本机收盘参考未能保存".to_owned());
                 self.checked = None;
                 self.missing.clear();
                 desk.quotes
@@ -375,6 +425,9 @@ impl Market {
                                 }
                                 self.book.observe(desk.data(), session, &q, now);
                                 desk.quotes.insert(q.symbol.clone(), q);
+                            }
+                            if self.book.closes.save().is_err() {
+                                self.error = Some("本机收盘参考未能保存".into());
                             }
                         }
                     }

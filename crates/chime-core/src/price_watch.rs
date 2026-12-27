@@ -83,6 +83,7 @@ impl StockAlertRecord {
             source: source.into(),
             quote_at_ms: at,
             round,
+            review: None,
         })
     }
 

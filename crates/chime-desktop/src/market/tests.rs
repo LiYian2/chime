@@ -16,6 +16,8 @@ fn quote(t: i64, p: f64) -> Quote {
         symbol: "sh510300".into(),
         name: "示例".into(),
         price: p,
+        open: p,
+        previous_close: None,
         at_ms: t,
         source: "tencent".into(),
     }
@@ -41,6 +43,130 @@ fn sync(from: &Desk, to: &mut Desk) {
             .unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn concurrent_review_survives_an_earlier_normal_copy_and_acknowledgment() {
+    let root = tempfile::tempdir().unwrap();
+    let t = at();
+    let c = Calendar::default();
+    let mut a = Profile::local(root.path().join("a")).open(t).unwrap();
+    let mut b = Profile::local(root.path().join("b")).open(t).unwrap();
+    seed(&mut a).unwrap();
+    sync(&a, &mut b);
+    for (d, when, gap) in [(&mut a, t, false), (&mut b, t + 1, true)] {
+        let mut book = Book::default();
+        let mut q = quote(when, 3.92);
+        q.previous_close = Some(if gap { 4.2 } else { 3.95 });
+        book.observe(d.data(), &c, &q, when);
+        book.settle(d, &c, Role::Local, when).unwrap();
+    }
+    a.save(t + 10, |w, stamp| {
+        prices::write(
+            "price.ack",
+            json!({"id":"A","expected_triggered_at_ms":t}),
+            w,
+            stamp,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    sync(&a, &mut b);
+    sync(&b, &mut a);
+    assert_eq!(a.data().alerts, b.data().alerts);
+    let r = &a.data().alerts[0];
+    assert!(r.signal.as_ref().unwrap().review.is_some());
+    assert!(!r.outstanding(t + 11));
+}
+
+#[test]
+fn an_adjusted_reference_is_compared_only_with_the_last_session_close_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let t = at(); // Monday, 10:00 in Shanghai.
+    let friday = t - 3 * DAY + 5 * HOUR;
+    let c = Calendar::default();
+    for (i, (when, closing, expected)) in [
+        (friday, 4., true),
+        (friday, 3.953, true),
+        (friday, 3.93, false),
+        (friday - DAY, 4., false),
+        (friday - 1, 4., false),
+        (friday + DAY, 4., false),
+        (t, 4., false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let profile = Profile::local(root.path().join(format!("local-{i}")));
+        let mut d = profile.open(t).unwrap();
+        seed(&mut d).unwrap();
+        let mut m = Market::new(&profile.dir);
+        m.book.observe(d.data(), &c, &quote(when, closing), when);
+        m.book.closes.save().unwrap();
+        let mut m = Market::new(&profile.dir);
+        let mut q = quote(t, 3.91);
+        q.previous_close = Some(3.91);
+        m.book.observe(d.data(), &c, &q, t);
+        let notice = m
+            .book
+            .settle(&mut d, &c, Role::Local, t)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(notice.title.contains("核对目标价"), expected, "{i}");
+        assert_eq!(
+            json!(&d.data().alerts[0].signal)["review"] == "reference_shift",
+            expected
+        );
+        let exported =
+            serde_json::to_string(&d.data().journal.since(&Default::default()).unwrap()).unwrap();
+        assert!(!exported.contains(&friday.to_string()));
+    }
+}
+
+#[test]
+fn anomalous_gaps_are_labeled_for_review_on_both_desktops_before_delivery() {
+    let root = tempfile::tempdir().unwrap();
+    let c = Calendar::default();
+    let t = at();
+    for (index, (open, last, previous, expected)) in [
+        (3.8, 3.94, Some(4.), "opening_gap"),
+        (4., 3.79, Some(4.), "large_move"),
+        (4.02, 3.97, Some(4.), ""),
+        (3.9, 3.95, None, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut d = Profile::local(root.path().join(format!("left-{index}")))
+            .open(t)
+            .unwrap();
+        seed(&mut d).unwrap();
+        let mut b = Book::default();
+        let mut q = quote(t, last);
+        q.open = open;
+        q.previous_close = previous;
+        b.observe(d.data(), &c, &q, t);
+        let n = b.settle(&mut d, &c, Role::Local, t).unwrap().0.unwrap();
+        assert_eq!(
+            n.title.contains("疑似除权/异常波动，请核对目标价"),
+            !expected.is_empty()
+        );
+        if !expected.is_empty() {
+            assert!(!n.body.contains("越过"));
+        }
+        let mut peer = Profile::local(root.path().join(format!("right-{index}")))
+            .open(t)
+            .unwrap();
+        sync(&d, &mut peer);
+        let r = &peer.data().alerts[0];
+        assert!(r.outstanding(t));
+        assert_eq!(
+            json!(r.signal)["review"].as_str().unwrap_or_default(),
+            expected
+        );
+        assert!(r.next_signal(last, t + 1000, "sina", t + 1000).is_none());
+    }
 }
 
 #[test]

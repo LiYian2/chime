@@ -13,8 +13,8 @@ pub mod verre;
 pub use petdex::{discover_petdex_packs, PetAction, PetPack, PetdexManifest};
 pub use schema::{
     merge_envelopes, AlertDirection, AlertRepeatPolicy, LocalFileSyncTransport, MergeStats,
-    PriceSignal, PriceStage, StockAlertRecord, SyncEnvelope, SyncTransport, TodoPriority,
-    TodoRecord, TodoSource, TodoStepRecord, SYNC_SCHEMA_VERSION,
+    PriceReview, PriceSignal, PriceStage, StockAlertRecord, SyncEnvelope, SyncTransport,
+    TodoPriority, TodoRecord, TodoSource, TodoStepRecord, SYNC_SCHEMA_VERSION,
 };
 pub use stock::{extract_candidate_codes, format_price, is_fund_or_etf, normalize_symbol};
 pub use verre::{VerreAgentPhase, VerreStatusSummary, VerreThreadSnapshot};

@@ -665,6 +665,8 @@ fn watch_panel_adds_a_rule_pauses_locally_and_preserves_event_price_on_ack() {
             symbol: "sh510300".into(),
             name: "示例 ETF".into(),
             price: 4.02,
+            open: 4.01,
+            previous_close: Some(3.99),
             at_ms: now - 3000,
             source: "sina".into(),
         },

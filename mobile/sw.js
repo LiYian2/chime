@@ -1,5 +1,5 @@
 // Only public, unparameterized shell files. No API requests or credentials.
-const CACHE = 'chime-shell-1';
+const CACHE = 'chime-shell-2';
 const SHELL = ['/', '/style.css', '/app.js', '/manifest.webmanifest',
   '/icon.svg', '/icon-192.png', '/icon-512.png'];
 

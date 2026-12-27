@@ -216,6 +216,14 @@ fn merge(current: &mut Rule, change: &Change) {
             ),
         };
         let ack = merged.acknowledged_at_ms.max(other.acknowledged_at_ms);
+        // Either observer may hold the previous close. Preserve that warning
+        // without changing the canonical notification or its acknowledgment.
+        let review = merged
+            .signal
+            .iter()
+            .chain(&other.signal)
+            .filter_map(|s| s.review)
+            .max();
         if newer {
             merged.triggered_at_ms = other.triggered_at_ms;
             merged.acknowledged_at_ms = other.acknowledged_at_ms;
@@ -223,6 +231,9 @@ fn merge(current: &mut Rule, change: &Change) {
         }
         if same {
             merged.acknowledged_at_ms = ack;
+            if let Some(signal) = &mut merged.signal {
+                signal.review = review;
+            }
         }
     }
     if change.kind == Kind::Snapshot {

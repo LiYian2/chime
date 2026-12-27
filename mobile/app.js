@@ -565,7 +565,10 @@ function priceCard(rule) {
   }
   const signal = rule.signal;
   if (signal) {
-    const stage = { near: '接近目标', reached: '已达目标' }[signal.stage];
+    if (signal.review) {
+      card.append(element('p', '疑似除权/异常波动，请核对目标价', 'late'));
+    }
+    const stage = signal.review ? '触发参考' : { near: '接近目标', reached: '已达目标' }[signal.stage];
     const source = { tencent: '腾讯行情', sina: '新浪行情' }[signal.source];
     const price = signal.price != null ? '触发价 ' + amount(signal.price) : '';
     const when = signal.quote_at_ms != null ? '报价于 ' + stamp(signal.quote_at_ms, true) : '';

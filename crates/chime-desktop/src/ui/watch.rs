@@ -574,10 +574,24 @@ impl Chime {
                         }
                     }
                     if let Some(fired) = r.triggered_at_ms {
+                        if let Some(reason) = r.signal.as_ref().and_then(|s| s.review) {
+                            use chime_core::PriceReview::*;
+                            let color = amber(ui);
+                            ui.text(market::REVIEW).font_semibold().text_color(color);
+                            ui.text(match reason {
+                                ReferenceShift => "昨收参考与本机上个交易日收盘价相差至少 1%",
+                                OpeningGap => "开盘价与昨收参考相差至少 5%",
+                                LargeMove => "触发价与昨收参考相差至少 5%",
+                            })
+                            .text_sm()
+                            .muted();
+                        }
                         let label = r.signal.as_ref().map_or("外部提醒".into(), |s| {
                             format!(
                                 "{}  {}",
-                                if s.stage == PriceStage::Near {
+                                if s.review.is_some() {
+                                    "触发参考"
+                                } else if s.stage == PriceStage::Near {
                                     "接近"
                                 } else {
                                     "已到价"

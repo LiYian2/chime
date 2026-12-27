@@ -263,7 +263,9 @@ fn display(name: &str, value: &Value) -> String {
         .into(),
         Value::Object(_) if name == "signal" => format!(
             "{} · {} · {}",
-            if value["stage"] == "reached" {
+            if value["review"].is_string() {
+                "需核对目标价"
+            } else if value["stage"] == "reached" {
                 "到价"
             } else {
                 "接近"

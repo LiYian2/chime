@@ -30,6 +30,7 @@ def demo(base, folder):
         "updated_at_ms": sample - 60_000,
         "updated_by": "example",
         "signal": {
+            "review": "reference_shift",
             "stage": "near",
             "price": 3.98,
             "quote_at_ms": sample - 26_000,
@@ -125,6 +126,7 @@ def exercise(browser, binary, root, width, capture):
         page.locator("#close").click()
         page.locator("[data-page=prices]").click()
         expect(page.locator("#items")).to_contain_text("3.980")
+        expect(page.locator("#items")).to_contain_text("疑似除权/异常波动，请核对目标价")
         expect(page.locator("#items")).to_contain_text("4.020")
         expect(page.locator("#items")).to_contain_text("桌面应用未运行")
         expect(page.locator("#items")).to_contain_text("已过期")
