@@ -129,12 +129,14 @@ with tempfile.TemporaryDirectory() as folder:
 ### 价位和修改记录
 
 ```sh
-chime-desktop cli price.quote '{"codes":["510300","159915"]}'
+chime-desktop cli price.quote '{"codes":["510300","159915","00700"]}'
 chime-desktop cli price.list '{"code":"510300"}'
 chime-desktop cli audit.list '{"actor":"mobile"}'
 ```
 
-`price.quote` 由当前命令进程联网查询，无需启动桌面端。它不修改工作区、写历史或触发提醒，`version` 为 `null`。结果包含 `symbol`、`name`、`price`、`source`、报价时间 `at_ms`、北京时间日期 `trading_date`（整数 YYYYMMDD）和 `fresh`。顶层返回检查时间 `checked_at_ms`、交易时段 `market` 和未取得报价的 `missing`。休市和过期数据的 `fresh` 为 `false`。没有可返回的报价时返回 `quotes` 错误，日历读取失败则返回 `calendar` 错误。
+`price.quote` 由当前命令进程联网查询，无需启动桌面端。它不修改工作区、写历史或触发提醒，`version` 为 `null`。每行包含 `symbol`、`name`、`currency`、`price`、`source`、原始报价时间 `at_ms`、北京时间日期 `trading_date`（整数 YYYYMMDD）、`market` 和 `state`。顶层提供 `checked_at_ms`、各市场概况和未取得报价的 `missing`。没有可返回的报价时返回 `quotes` 错误，日历读取失败则返回 `calendar` 错误。
+
+每个市场单独判定 `live`、`delayed`、`stale` 或 `closed`。只有实时且时段匹配的价格才有 `fresh=true` 和有效截止时间 `valid_until_ms`。休市时如能确定下次开盘时间则给出 `next_open_ms`。沪深北按六位、支持的港币柜台按五位数字字符串传入，保留前导零。不要对比不同币种的目标价。
 
 `price.refresh` 让正在运行的桌面端异步刷新全部启用的档位，与面板里的「刷新报价」相同。已有查询时合并请求，`result.coalesced` 为 `true`。请用 `price.list` 检查 `monitor.loading`、`checked_at_ms` 和缺失项。暂停、没有启用档位或桌面端未启动时会拒绝刷新。刷新不会单独修改规则，交易时段内取得的新报价仍走正常提醒判断。
 
@@ -144,11 +146,12 @@ chime-desktop cli audit.list '{"actor":"mobile"}'
 
 | 操作 | 参数和行为 |
 | --- | --- |
-| `price.quote` | `codes`，含 1 至 50 个六位字符串的数组。只读，单独联网 |
-| `price.list` | 可选六位字符串 `code` |
+| `price.quote` | `codes`，含 1 至 50 个代码字符串的数组。只读，单独联网 |
+| `price.list` | 可选 `code` 与 `include_deleted`。桌面运行时可查 `monitor.quote_states` 中各证券的状态 |
 | `price.refresh` | 无参数。在 macOS 或 Ubuntu 请求桌面端刷新已启用的档位 |
 | `price.get` | 规则 `id` |
-| `price.add` | 六位字符串 `code`、`direction`（`buy_below` 或 `sell_above`）、正数 `target_price`。可自定非重复 `id`，每档一个 |
+| `price.add` | 字符串 `code`、`direction`（`buy_below` 或 `sell_above`）、正数 `target_price`。可自定非重复 `id`，每档一个 |
+| `price.add_many` | `rules` 数组，每项使用 `price.add` 参数。1 至 24 档一并提交，任何冲突整批取消，返回 `result.ids` 和一份审计回执 |
 | `price.update` | `id` 和要改的字段。支持证券代码、`market_symbol`、方向、目标价、`name`、`buffer_percent`、`planned_qty`、`thesis`、`tags`、`analysis_source`、`expires_at_ms`、`repeat_policy`、`notify_on_target`、`is_enabled`。修改证券、目标价或方向会清除旧触发和确认 |
 | `price.delete` | `id`，保留删除记录且不复用旧 ID |
 | `price.ack` | `id`、`expected_triggered_at_ms`。使用当前规则的 `triggered_at_ms`，防止误确认另一条新事件 |
@@ -156,6 +159,8 @@ chime-desktop cli audit.list '{"actor":"mobile"}'
 | `audit.get` | 用修改记录的 `id` 查看来源、操作者、设备、时间和每项改动的 `before` 与 `after` |
 
 新增价位默认 `buffer_percent=1.5`、`repeat_policy="daily_once"`、`notify_on_target=false`。可选 `once` 或 `every30_min`，到价时需要再提醒一次可将 `notify_on_target` 设为 `true`。单独暂停一档用 `is_enabled=false`。[盯盘指南](MARKET.md)包含多档示例和提醒时机。
+
+批量写入可通过 `cli -` 在请求顶层设置 `deadline_ms`（Unix 毫秒）。桌面队列超过期限时拒绝新写入，返回 `deadline_elapsed`。同一操作者和请求编号的成功回执仍可查询。研究库提交会携带工作区版本、请求编号和截止时间。研究库选档采用到价、缓冲 0%、每日一次。
 
 进度和修改记录只追加。`changes` 记录写入当时看到的差异。若离线新增的提醒在合并时因待办关闭而自动撤销，`automatic` 单独标记这个结果。普通查询、失败写入和无变化重试不产生虚假修改记录。
 

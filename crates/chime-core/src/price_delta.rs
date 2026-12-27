@@ -24,12 +24,13 @@ fn validate<'a>(rules: impl Iterator<Item = &'a Rule>) -> Result<(), String> {
         if rule.id.trim().is_empty() || !ids.insert(&rule.id) {
             return Err("价位规则的 ID 为空或重复".into());
         }
-        if rule.code.len() != 6
-            || !rule.code.bytes().all(|c| c.is_ascii_digit())
-            || !matches!(
-                rule.market_symbol.strip_suffix(&rule.code),
-                Some("sh" | "sz" | "bj")
-            )
+        let exchange = rule.market_symbol.strip_suffix(&rule.code);
+        if !rule.code.bytes().all(|c| c.is_ascii_digit())
+            || !match exchange {
+                Some("sh" | "sz" | "bj") => rule.code.len() == 6,
+                Some("hk") => crate::stock::is_hk_code(&rule.code),
+                _ => false,
+            }
         {
             return Err("价位规则的证券代码或市场标识无效".into());
         }

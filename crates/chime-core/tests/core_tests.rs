@@ -197,6 +197,29 @@ fn stock_and_etf_helpers_cover_all_prefixes() {
 }
 
 #[test]
+fn hk_dollar_watch_does_not_accept_usd_or_renminbi_counters() {
+    for code in ["09000", "09599", "09700", "09849", "80700", "90001"] {
+        assert!(!chime_core::stock::is_hk_code(code), "{code}");
+    }
+    for code in ["00001", "08999", "09600", "09699", "09850", "09999"] {
+        assert_eq!(normalize_symbol(code), format!("hk{code}"));
+    }
+}
+
+#[test]
+fn hk_codes_keep_leading_zeros_and_three_decimal_places_without_clipboard_detection() {
+    assert_eq!(normalize_symbol("00700"), "hk00700");
+    assert_eq!(normalize_symbol("00386.HK"), "hk00386");
+    assert_eq!(normalize_symbol("HK 00005"), "hk00005");
+    assert_eq!(normalize_symbol("000700"), "sz000700");
+    assert_eq!(format_price(4.645, "00386"), "4.645");
+    assert_eq!(format_price(4.64, "hk00386"), "4.640");
+    assert_eq!(format_price(4.64, "600028"), "4.64");
+    assert!(!is_fund_or_etf("00386"));
+    assert!(extract_candidate_codes("编号 00386").is_empty());
+}
+
+#[test]
 fn local_file_sync_roundtrip() {
     let dir = std::env::temp_dir().join("chime_sync_test");
     let file = dir.join("sync_state.json");

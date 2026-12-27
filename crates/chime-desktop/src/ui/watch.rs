@@ -121,7 +121,7 @@ fn direction(r: &Rule) -> &'static str {
 // The first valid tick must lie inside the range. Nearest rounding
 // could otherwise promise a notification a tick too early.
 fn threshold(t: f64, percent: f64, code: &str, down: bool) -> String {
-    let ticks = if chime_core::is_fund_or_etf(code) {
+    let ticks = if chime_core::stock::price_decimals(code.trim()) == 3 {
         1000.0
     } else {
         100.0
@@ -140,7 +140,7 @@ fn threshold(t: f64, percent: f64, code: &str, down: bool) -> String {
     } else {
         (at - fuzz).ceil().max(1.0)
     };
-    format_price(boundary / ticks, code)
+    format_price(boundary / ticks, code.trim())
 }
 fn policy(p: Repeat) -> &'static str {
     match p {
@@ -266,7 +266,7 @@ impl Chime {
         });
         ui.card().w_fill().p(14).gap(10).children(|ui| {
             ui.row().w_fill().gap(12).children(|ui| {
-                label(ui, "证券代码", &mut f.code, "6 位股票或基金代码");
+                label(ui, "证券代码", &mut f.code, "沪深北 6 位，港股 5 位");
                 label(ui, "名称（可选）", &mut f.name, "留空取行情名称");
             });
             ui.segmented(&mut f.direction).w_fill().children(|g| {
@@ -474,7 +474,17 @@ impl Chime {
                     if !paused {
                         let detail = if total == 0 {
                             "添加启用的价位后开始查询".to_string()
-                        } else if self.market.session.as_ref().is_ok_and(|c| c.open(now)) {
+                        } else if self.market.session.as_ref().is_ok_and(|c| {
+                            c.any_open(
+                                self.desk
+                                    .data()
+                                    .alerts
+                                    .iter()
+                                    .filter(|r| r.active_at(now))
+                                    .map(|r| r.market_symbol.as_str()),
+                                now,
+                            )
+                        }) {
                             format!("约 10 秒更新一次  ·  {role}")
                         } else {
                             if self.desk.data().preferences.brief.morning {
@@ -513,7 +523,7 @@ impl Chime {
             ui.card().p(18).gap(9).w_fill().children(|ui| {
                 section(ui, "想关注哪一个价位？");
                 ui.text(
-                    "输入沪、深、北市场的六位证券代码和目标价。每档可分别设置接近范围与提醒频率。",
+                    "输入沪深北六位代码，或港币计价的五位港股代码。每档可分别设置接近范围与提醒频率。",
                 )
                 .muted();
                 ui.text("行情来自腾讯和新浪，可能延迟。只发送证券代码，不会下单。")
@@ -525,7 +535,9 @@ impl Chime {
         for r in ordered {
             let q = self.desk.quotes.get(&r.market_symbol);
             let missing = self.market.missing.contains(&r.market_symbol);
-            let fresh = q.is_some_and(|v| self.market.fresh(now, v.at_ms)) && !paused && !missing;
+            let fresh = q.is_some_and(|v| self.market.fresh_for(&r.market_symbol, now, v.at_ms))
+                && !paused
+                && !missing;
             let name = if r.name.trim().is_empty() {
                 q.map(|v| v.name.as_str()).unwrap_or("未命名")
             } else {
@@ -539,7 +551,13 @@ impl Chime {
                             .font_semibold()
                             .truncate()
                             .w_fill();
-                        ui.text(&r.code).tabular_nums(true).muted();
+                        if r.market_symbol.starts_with("hk") {
+                            ui.text(format!("港 {} · HKD", r.code))
+                                .tabular_nums(true)
+                                .muted();
+                        } else {
+                            ui.text(&r.code).tabular_nums(true).muted();
+                        }
                         if !r.is_enabled {
                             ui.badge("已停用");
                         } else if !r.active_at(now) {
@@ -566,9 +584,22 @@ impl Chime {
                         ui.text(policy(r.repeat_policy)).muted().text_sm();
                     });
                     if let Some(q) = q {
+                        let label = match self.market.session.as_ref() {
+                            Ok(cal) if !paused && !missing => match prices::quote_state(
+                                cal.for_symbol(&r.market_symbol),
+                                now,
+                                q.at_ms,
+                            ) {
+                                "live" => "现价",
+                                "delayed" => "延迟报价",
+                                "closed" => "休市报价",
+                                _ => "过期报价",
+                            },
+                            _ => "上次报价",
+                        };
                         ui.text(format!(
                             "{} {}   ·   {}   ·   {}",
-                            if fresh { "现价" } else { "上次报价" },
+                            label,
                             format_price(q.price, &r.code),
                             stamp(q.at_ms),
                             q.source_name()
@@ -587,7 +618,12 @@ impl Chime {
                     if r.active_at(now) && !paused && !demo {
                         if missing {
                             ui.text("本次未取得有效报价").text_color(caution).text_sm();
-                        } else if !fresh && self.market.session.as_ref().is_ok_and(|c| c.open(now))
+                        } else if !fresh
+                            && self
+                                .market
+                                .session
+                                .as_ref()
+                                .is_ok_and(|c| c.for_symbol(&r.market_symbol).open(now))
                         {
                             ui.text(if q.is_none() {
                                 "等待有效报价"
@@ -721,5 +757,7 @@ mod tests {
         assert_eq!(threshold(3.95, 1.0, "510300", true), "3.989");
         assert_eq!(threshold(3.95, 1.0, "510300", false), "3.911");
         assert_eq!(threshold(10.0, 1.0, "600000", true), "10.10");
+        assert_eq!(threshold(4.645, 0.0, "00386", true), "4.645");
+        assert_eq!(threshold(4.645, 0.0, "00386", false), "4.645");
     }
 }

@@ -33,7 +33,7 @@ impl Market {
     pub(super) fn reference_request(&self, d: &Desk, now: i64) -> Option<(NaiveDate, Vec<String>)> {
         let day = self.reference_day(d, now)?;
         let mut pending = symbols(d.data(), now);
-        pending.retain(|symbol| self.close_on(symbol, day).is_none());
+        pending.retain(|symbol| !symbol.starts_with("hk") && self.close_on(symbol, day).is_none());
         (!pending.is_empty()).then_some((day, pending))
     }
 

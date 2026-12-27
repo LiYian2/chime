@@ -9,11 +9,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub(super) const OPS: &[(&str, bool, &str)] = &[
-    ("price.quote", false, "联网查询至多 50 个六位代码，传入 codes 数组。只读，不会触发提醒"),
+    ("price.quote", false, "联网查询至多 50 个沪深北六位或港股五位代码，传入 codes 数组。只读，不会触发提醒"),
     ("price.refresh", false, "请求运行中的桌面端刷新启用的价位报价，合并在途查询。无参数"),
-    ("price.list", false, "列出价位规则，可选 code"),
+    ("price.list", false, "列出价位规则，可选 code、include_deleted"),
     ("price.get", false, "读取一条价位规则，传入 id"),
     ("price.add", true, "新增价位，传入 code、direction、target_price，可选 id 和更新支持的字段"),
+    ("price.add_many", true, "一次新增 1 至 24 个档位，rules 数组中每项为 price.add 的参数。任一冲突则全部取消"),
     ("price.delete", true, "删除价位规则，传入 id，保留删除记录"),
     ("price.ack", true, "确认提醒，传入 id 和 expected_triggered_at_ms，取自当前 triggered_at_ms"),
     ("price.update", true, "传入 id，按需更新 code、market_symbol、direction、target_price、name、buffer_percent、planned_qty、thesis、tags、analysis_source、expires_at_ms、repeat_policy、notify_on_target、is_enabled"),
@@ -29,6 +30,8 @@ struct Id {
 #[serde(deny_unknown_fields)]
 struct Filter {
     code: Option<String>,
+    #[serde(default)]
+    include_deleted: bool,
 }
 
 #[derive(Deserialize)]
@@ -39,8 +42,10 @@ struct Acknowledge {
 }
 
 fn symbol(code: &str) -> Result<String, String> {
-    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("code 需要是六位数字字符串".into());
+    if !chime_core::stock::is_hk_code(code)
+        && (code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("code 需要沪深北六位代码或以 0 开头的五位港股代码".into());
     }
     Ok(chime_core::normalize_symbol(code))
 }
@@ -61,11 +66,15 @@ pub(super) fn read(action: &str, params: Value, w: &Workspace) -> Result<Value, 
             if let Some(code) = params.get("code") {
                 symbol(code.as_str().ok_or("请使用证券代码字符串")?)?;
             }
-            let Filter { code } = parse(params)?;
+            let Filter {
+                code,
+                include_deleted,
+            } = parse(params)?;
             Ok(json!(w
                 .alerts
                 .iter()
-                .filter(|r| !r.deleted && code.as_ref().is_none_or(|c| r.code == *c))
+                .filter(|r| (include_deleted || !r.deleted)
+                    && code.as_ref().is_none_or(|c| r.code == *c))
                 .collect::<Vec<_>>()))
         }
         "price.get" => {
@@ -159,6 +168,41 @@ pub(crate) fn write(
     if !params.is_object() {
         return Err("请输入价位参数对象".into());
     }
+    if action == "price.add_many" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Batch {
+            rules: Vec<Value>,
+        }
+        let Batch { rules } = parse(params)?;
+        if !(1..=24).contains(&rules.len()) {
+            return Err("请一次选择 1 至 24 个档位".into());
+        }
+        let mut additions = Vec::with_capacity(rules.len());
+        for row in rules {
+            let rule = definition(row, None, at)?;
+            if rule.id.trim().is_empty()
+                || rule.id.chars().any(char::is_control)
+                || w.alerts.iter().chain(&additions).any(|r| r.id == rule.id)
+            {
+                return Err("价位规则 ID 无效或已被使用".into());
+            }
+            if w.alerts
+                .iter()
+                .chain(&additions)
+                .any(|r| !r.deleted && chime_core::price_delta::same_target(r, &rule))
+            {
+                return Err("已有同证券、方向和目标价的档位，请核对后重选".into());
+            }
+            additions.push(rule);
+        }
+        // Publish one delta, never a series of individually visible writes.
+        let ids: Vec<_> = additions.iter().map(|r| &r.id).collect();
+        PriceDelta::between(&[], &additions)
+            .ok_or("缺少新增档位")?
+            .apply(&mut w.alerts)?;
+        return Ok(json!({"ids":ids}));
+    }
     let (old, rule) = match action {
         "price.add" => {
             let rule = definition(params, None, at)?;
@@ -246,12 +290,18 @@ pub(crate) fn monitor(desk: &Desk, session: Option<&Market>, now: i64) -> Value 
         return json!({"state":"stopped"});
     };
     let data = desk.data();
+    let symbols = || {
+        data.alerts
+            .iter()
+            .filter(|r| r.active_at(now))
+            .map(|r| r.market_symbol.as_str())
+    };
     let state = if data.preferences.market_paused {
         "paused"
     } else if !data.alerts.iter().any(|r| r.active_at(now)) {
         "idle"
     } else if let Ok(calendar) = &market.session {
-        if calendar.open(now) {
+        if calendar.any_open(symbols(), now) {
             "active"
         } else {
             "closed"
@@ -264,15 +314,49 @@ pub(crate) fn monitor(desk: &Desk, session: Option<&Market>, now: i64) -> Value 
             .session
             .as_ref()
             .ok()
-            .and_then(|c| c.next_open_ms(now))
+            .and_then(|c| c.next_open_for(symbols(), now))
     } else {
         None
     };
+    let mut observations = serde_json::Map::new();
+    if matches!(state, "active" | "closed") {
+        if let Ok(calendar) = &market.session {
+            for (symbol, q) in &desk.quotes {
+                if !market.missing.contains(symbol) {
+                    let status = quote_state(calendar.for_symbol(symbol), now, q.at_ms);
+                    observations.insert(symbol.clone(), json!(status));
+                }
+            }
+        }
+    }
     json!({
         "state": state, "loading": market.loading(), "market": market.status(now), "checked_at_ms": market.checked,
+        "quote_states": observations,
         "next_open_ms": next, "server_ms": now,
         "missing": market.missing, "error": market.error.is_some(),
     })
+}
+
+// Derive the public state from the same venue calendar that admits an alert.
+// A timestamp outside this session can be informative without being actionable.
+pub(crate) fn quote_state(cal: &crate::exchange::Calendar, now: i64, tick: i64) -> &'static str {
+    if cal.fresh(now, tick) {
+        return "live";
+    }
+    if cal.open(now) {
+        return if (90_001..=20 * crate::calendar::MINUTE).contains(&now.saturating_sub(tick))
+            && cal.fresh(tick, tick)
+        {
+            "delayed"
+        } else {
+            "stale"
+        };
+    }
+    if cal.recent_close(now, tick) {
+        "closed"
+    } else {
+        "stale"
+    }
 }
 
 /// Invoked by the requesting CLI process, never by the desktop writer.
@@ -294,11 +378,7 @@ pub(super) fn lookup(params: Value, dir: &std::path::Path) -> Result<Value, supe
         .collect::<Result<Vec<_>, _>>()
         .map_err(Error::invalid)?;
     let cal = crate::market::calendar(dir).map_err(|e| Error::new("calendar", e))?;
-    let start = crate::calendar::now_ms();
-    let quotes = crate::quotes::fetch(&symbols, |t| {
-        !cal.open(start) || cal.fresh(crate::calendar::now_ms(), t)
-    })
-    .map_err(|e| Error::new("quotes", e))?;
+    let quotes = crate::quotes::fetch(&symbols, &cal).map_err(|e| Error::new("quotes", e))?;
     let now = crate::calendar::now_ms();
     let missing = symbols
         .iter()
@@ -308,15 +388,39 @@ pub(super) fn lookup(params: Value, dir: &std::path::Path) -> Result<Value, supe
         .iter()
         .map(|q| {
             let mut row = json!(q);
-            row["fresh"] = json!(cal.fresh(now, q.at_ms));
+            let venue = cal.for_symbol(&q.symbol);
+            let fresh = venue.fresh(now, q.at_ms);
+            row["fresh"] = json!(fresh);
+            row["market"] = json!(venue.status(now));
+            row["currency"] = json!(if q.symbol.starts_with("hk") {
+                "HKD"
+            } else {
+                "CNY"
+            });
+            row["state"] = json!(quote_state(venue, now, q.at_ms));
+            row["valid_until_ms"] = json!(fresh.then(|| venue.last_valid_ms(q.at_ms)));
+            row["next_open_ms"] = json!((!venue.open(now))
+                .then(|| venue.next_open_ms(now))
+                .flatten());
             row["trading_date"] = json!(crate::exchange::trading_date(q.at_ms));
             row
         })
         .collect::<Vec<_>>();
+    let hk = symbols.iter().any(|s| s.starts_with("hk"));
+    let mainland = symbols.iter().any(|s| !s.starts_with("hk"));
+    let market = if hk && mainland {
+        format!(
+            "沪深北 {} · 港股 {}",
+            cal.status(now),
+            cal.for_symbol("hk").status(now)
+        )
+    } else {
+        cal.for_symbol(&symbols[0]).status(now).to_owned()
+    };
     Ok(
         json!({"ok":true,"action":"price.quote","result":results,"version":null,
         "changed":false,"audit_id":null,"replayed":false,"sync":{"state":"local"},
-        "checked_at_ms":now,"market":cal.status(now),"missing":missing}),
+        "checked_at_ms":now,"market":market,"missing":missing}),
     )
 }
 
@@ -324,6 +428,173 @@ pub(super) fn lookup(params: Value, dir: &std::path::Path) -> Result<Value, supe
 mod tests {
     use super::*;
     use crate::calendar::stamp;
+
+    fn local(time: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(&format!("{time}+08:00"))
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn lunch_snapshot_must_belong_to_the_recent_morning_close() {
+        let calendar = crate::exchange::Calendar::default();
+        let now = local("2026-12-28T12:20:00");
+        for (symbol, close) in [("sh510300", "11:30:00"), ("hk00700", "12:00:00")] {
+            let venue = calendar.for_symbol(symbol);
+            let close = local(&format!("2026-12-28T{close}"));
+            for at in [close - 90_000, close - 1000, close, close + 3000] {
+                assert_eq!(quote_state(venue, now, at), "closed", "{symbol} {at}");
+            }
+            for at in [
+                local("2026-12-28T09:31:00"),
+                close - 90_001,
+                close + 10 * 60_000,
+                local("2026-12-28T12:20:01"),
+            ] {
+                assert_eq!(quote_state(venue, now, at), "stale", "{symbol} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn mainland_snapshot_accepts_recent_close_publication_but_rejects_early_or_unrelated_ticks() {
+        let cal = crate::exchange::Calendar::default();
+        for now in [
+            "2026-12-25T17:00:00",
+            "2026-12-26T10:00:00",
+            "2026-12-28T09:29:59",
+        ] {
+            for time in ["15:00:00", "15:01:00", "15:10:00", "17:00:00"] {
+                let tick = local(&format!("2026-12-25T{time}"));
+                assert_eq!(
+                    quote_state(&cal, local(now), tick),
+                    "closed",
+                    "{now} {time}"
+                );
+                assert!(!cal.fresh(local(now), tick));
+            }
+            for time in ["09:31:00", "11:30:00", "14:56:59", "14:59:59", "17:00:01"] {
+                let tick = local(&format!("2026-12-25T{time}"));
+                assert_eq!(quote_state(&cal, local(now), tick), "stale", "{now} {time}");
+            }
+        }
+        for (now, tick) in [
+            ("2027-01-01T10:10:00", "2026-12-30T15:00:00"),
+            ("2026-12-28T09:29:59", "2026-12-28T09:20:00"),
+            ("2028-01-01T12:00:00", "2027-12-31T15:00:00"),
+            ("2026-12-25T15:01:00", "2026-12-25T15:01:01"),
+            ("2026-12-25T16:14:59", "2026-12-25T16:15:00"),
+            ("2026-12-28T17:00:00", "2026-12-25T16:15:00"),
+        ] {
+            assert_eq!(
+                quote_state(&cal, local(now), local(tick)),
+                "stale",
+                "{now} {tick}"
+            );
+        }
+        assert_eq!(
+            quote_state(
+                &cal,
+                local("2027-01-01T10:00:00"),
+                local("2026-12-31T15:10:00")
+            ),
+            "closed"
+        );
+    }
+
+    #[test]
+    fn mainland_provider_publication_times_are_display_only_even_on_the_next_market_morning() {
+        let cal = crate::exchange::Calendar::default();
+        let before_open = local("2026-12-28T09:29:59");
+        let open = local("2026-12-28T09:30:00");
+        let preferred = crate::quotes::quote_preference(&cal, || before_open);
+        // Rounded to the minute, these are publication times seen on the
+        // two mainland feeds. Late publication is not another live trade.
+        for (symbol, times) in [
+            ("bj920001", ["15:30:00", "15:32:00"]),
+            ("sh510300", ["15:34:00", "16:14:00"]),
+            ("sz000001", ["15:36:00", "16:15:00"]),
+        ] {
+            let venue = cal.for_symbol(symbol);
+            for time in times {
+                let tick = local(&format!("2026-12-25T{time}"));
+                assert_eq!(quote_state(venue, tick, tick), "closed", "{symbol} {time}");
+                assert!(!venue.fresh(tick, tick));
+                assert!(!venue.final_print(tick));
+                assert!(preferred(symbol, tick));
+                assert_eq!(quote_state(venue, before_open, tick), "closed");
+                assert_eq!(quote_state(venue, open, tick), "stale");
+            }
+        }
+    }
+
+    #[test]
+    fn hong_kong_snapshot_checks_the_half_or_full_trading_day_of_the_observation() {
+        let calendar = crate::exchange::Calendar::default();
+        let hk = calendar.for_symbol("hk00700");
+        let minute = crate::calendar::MINUTE;
+        for (end, next) in [
+            ("2026-12-24T12:00:00", "2026-12-28T09:18:00"),
+            ("2026-12-28T16:00:00", "2026-12-29T09:18:00"),
+        ] {
+            let cutoff = local(end);
+            for now in [cutoff + 12 * minute, local(next)] {
+                for at in [
+                    cutoff - 1000,
+                    cutoff,
+                    cutoff + 8 * minute + 50_000,
+                    cutoff + 10 * minute,
+                ] {
+                    assert_eq!(quote_state(hk, now, at), "closed", "{end} {now} {at}");
+                    assert!(!hk.fresh(now, at));
+                }
+                for at in [
+                    cutoff - 15 * minute,
+                    cutoff + 5 * minute,
+                    cutoff + 12 * minute,
+                ] {
+                    assert_eq!(quote_state(hk, now, at), "stale", "{end} {now} {at}");
+                }
+            }
+        }
+        for (now, tick) in [
+            ("2026-12-24T17:00:00", "2026-12-24T16:08:50"),
+            ("2026-12-25T17:00:00", "2026-12-25T16:08:50"),
+            ("2026-12-28T16:30:00", "2026-12-28T11:59:59"),
+            ("2026-12-28T16:03:00", "2026-12-28T16:03:00"),
+            ("2028-01-01T12:00:00", "2027-12-31T12:08:50"),
+        ] {
+            assert_eq!(
+                quote_state(hk, local(now), local(tick)),
+                "stale",
+                "{now} {tick}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_crossing_the_open_does_not_skip_the_backup_based_on_yesterdays_price() {
+        let cal = crate::exchange::Calendar::default();
+        let clock = std::cell::Cell::new(local("2026-12-28T09:29:59"));
+        let usable = crate::quotes::quote_preference(&cal, || clock.get());
+        let close = local("2026-12-25T15:10:00");
+        assert!(usable("sz000001", close));
+        assert!(!usable("bj920001", local("2026-12-25T09:31:00")));
+        assert!(!usable("sh510300", local("2026-12-28T09:20:00")));
+        assert!(!usable("hk00700", local("2026-12-24T11:59:59")));
+        clock.set(local("2026-12-28T09:30:02"));
+        assert!(!usable("sz000001", close));
+        for symbol in ["sh510300", "hk00700"] {
+            assert!(usable(symbol, clock.get() - 1000));
+        }
+        clock.set(local("2026-12-28T10:00:00"));
+        let delayed = clock.get() - 15 * crate::calendar::MINUTE;
+        assert!(!usable("hk00700", delayed));
+        assert_eq!(
+            quote_state(cal.for_symbol("hk00700"), clock.get(), delayed),
+            "delayed"
+        );
+    }
 
     fn level() -> Value {
         json!({"id":"A","code":"510300","direction":"buy_below","target_price":3.99})

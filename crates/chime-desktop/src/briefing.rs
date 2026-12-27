@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+// These slots and references use the mainland calendar. In particular
+// 15:05 is not a Hong Kong market close. HK signals still go to the normal
+// notification and acknowledgment ledger throughout their own session.
+fn in_digest(rule: &Rule) -> bool {
+    !rule.market_symbol.starts_with("hk")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Slot {
@@ -77,6 +84,9 @@ impl Daily {
         Ok(())
     }
     pub fn observe(&mut self, previous: &Self, day: i32, rule: &Rule, suspect: bool) {
+        if !in_digest(rule) {
+            return;
+        }
         let label = level(rule);
         if previous.day == day
             && previous
@@ -205,7 +215,7 @@ pub(crate) fn report(desk: &Desk, market: &Market, slot: Slot, now: i64) -> Resu
         if w.daily.day == today {
             touched.clone_from(&w.daily.reached);
         }
-        for r in &w.alerts {
+        for r in w.alerts.iter().filter(|r| in_digest(r)) {
             if let Some(s) = r.signal.as_ref().filter(|s| {
                 s.stage == chime_core::PriceStage::Reached
                     && trading_date(s.quote_at_ms) == today
@@ -226,7 +236,7 @@ pub(crate) fn report(desk: &Desk, market: &Market, slot: Slot, now: i64) -> Resu
             .collect();
         return Ok(result);
     }
-    for r in w.alerts.iter().filter(|r| r.active_at(now)) {
+    for r in w.alerts.iter().filter(|r| r.active_at(now) && in_digest(r)) {
         let price = match slot {
             Slot::Morning => previous.and_then(|d| market.close_on(&r.market_symbol, d)),
             Slot::Focus => desk
@@ -235,7 +245,7 @@ pub(crate) fn report(desk: &Desk, market: &Market, slot: Slot, now: i64) -> Resu
                 .filter(|q| {
                     !w.preferences.market_paused
                         && !market.missing.contains(&r.market_symbol)
-                        && cal.fresh(now, q.at_ms)
+                        && market.fresh_for(&r.market_symbol, now, q.at_ms)
                 })
                 .map(|q| q.price),
             Slot::Close => continue,

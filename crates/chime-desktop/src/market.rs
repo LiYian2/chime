@@ -2,7 +2,7 @@
 //! The UI is the sole journal writer. HTTPS and timeouts run on a worker.
 use crate::{
     background::Background,
-    calendar::{now_ms, MINUTE},
+    calendar::MINUTE,
     exchange::Calendar,
     quotes::{self, Quote},
     workspace::{Desk, Workspace},
@@ -144,6 +144,14 @@ pub struct Delivery {
 }
 impl Delivery {
     fn new(hits: &[(&Rule, PriceSignal)]) -> Self {
+        let amount = |r: &Rule, price| {
+            let value = format_price(price, &r.code);
+            if r.market_symbol.starts_with("hk") {
+                format!("HKD {value}")
+            } else {
+                value
+            }
+        };
         let mut labels = Vec::new();
         let mut ids = Vec::new();
         for (r, s) in hits {
@@ -152,8 +160,8 @@ impl Delivery {
                 labels.push(format!(
                     "{} 现价 {} · 目标 {}",
                     r.code,
-                    format_price(s.price, &r.code),
-                    format_price(r.target_price, &r.code)
+                    amount(r, s.price),
+                    amount(r, r.target_price)
                 ));
                 continue;
             }
@@ -166,7 +174,7 @@ impl Delivery {
                 "{} {} {}",
                 r.code,
                 stage,
-                format_price(r.target_price, &r.code)
+                amount(r, r.target_price)
             ));
         }
         let title = if hits.iter().any(|(_, s)| s.review.is_some()) {
@@ -176,7 +184,7 @@ impl Delivery {
             format!(
                 "{}  ·  {}",
                 if r.name.is_empty() { &r.code } else { &r.name },
-                format_price(s.price, &r.code)
+                amount(r, s.price)
             )
         } else {
             format!("{} 档价位提醒", labels.len())
@@ -196,6 +204,7 @@ impl Delivery {
 
 impl Book {
     fn observe(&mut self, w: &Workspace, session: &Calendar, q: &Quote, now: i64) {
+        let session = session.for_symbol(&q.symbol);
         if session.final_print(q.at_ms) && q.at_ms <= now.saturating_add(5000) {
             self.closes.remember(q);
         }
@@ -297,6 +306,7 @@ impl Book {
             .map(|r| (r.id.as_str(), r))
             .collect();
         self.pending.retain(|id, p| {
+            let session = session.for_symbol(&p.symbol);
             let Some(&r) = lookup.get(id.as_str()) else {
                 return false;
             };
@@ -360,10 +370,9 @@ fn fetch_async(symbols: Vec<String>, session: Calendar, wake: Waker) -> Result<M
             // A dropped receiver cancels further batches. One slow source cannot
             // block the event loop or the synchronization/CLI worker.
             for batch in symbols.chunks(50) {
-                let live = session.open(now_ms());
                 let msg = Batch {
                     symbols: batch.to_vec(),
-                    result: quotes::fetch(batch, |t| !live || session.fresh(now_ms(), t)),
+                    result: quotes::fetch(batch, &session),
                 };
                 if tx.send(msg).is_err() {
                     return;
@@ -390,17 +399,89 @@ fn symbols(w: &Workspace, now: i64) -> Vec<String> {
         .collect()
 }
 
+/// A slow feed or a backoff in one market must not miss a crossing in
+/// the other. Only nonempty groups ever start a worker.
+#[derive(Default)]
+struct Poll {
+    symbols: Vec<String>,
+    worker: Option<Mailbox>,
+    next: i64,
+    failures: u32,
+    error: Option<String>,
+}
+
+impl Poll {
+    fn set_symbols(&mut self, symbols: Vec<String>, missing: &mut BTreeSet<String>) {
+        if self.symbols != symbols {
+            for symbol in &self.symbols {
+                missing.remove(symbol);
+            }
+            *self = Self {
+                symbols,
+                ..Default::default()
+            };
+        }
+    }
+
+    fn pause(&mut self) {
+        self.worker = None;
+        self.next = 0;
+        self.failures = 0;
+        self.error = None;
+    }
+
+    fn receive(
+        &mut self,
+        cal: &Calendar,
+        now: i64,
+        missing: &mut BTreeSet<String>,
+        mut accept: impl FnMut(Quote),
+    ) -> bool {
+        let mut received = false;
+        while let Some(rx) = &self.worker {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    received = true;
+                    missing.extend(reply.symbols);
+                    match reply.result {
+                        Err(e) => self.error = Some(e),
+                        Ok(quotes) => {
+                            for q in quotes {
+                                if self.symbols.binary_search(&q.symbol).is_ok() {
+                                    missing.remove(&q.symbol);
+                                    accept(q);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    if self.symbols.iter().all(|s| missing.contains(s)) {
+                        self.failures = (self.failures + 1).min(3);
+                        self.next =
+                            cal.retry_deadline(now, (PERIOD << self.failures).min(MINUTE), PERIOD);
+                    } else {
+                        self.failures = 0;
+                    }
+                }
+            }
+        }
+        received
+    }
+}
+
 pub struct Market {
     pub session: Result<Calendar, String>,
     book: Book,
-    worker: Option<Mailbox>,
+    mainland: Poll,
+    hong_kong: Poll,
     reference: Option<reference::Job>,
     watch: Vec<String>,
     known_revision: Option<usize>,
     expires: Option<i64>,
-    next: i64,
     retry: i64,
-    failures: u32,
     pub missing: BTreeSet<String>,
     pub error: Option<String>,
     pub checked: Option<i64>,
@@ -415,14 +496,13 @@ impl Market {
                 closes: Closes::load(dir),
                 ..Default::default()
             },
-            worker: None,
+            mainland: Poll::default(),
+            hong_kong: Poll::default(),
             reference: None,
             watch: Vec::new(),
             known_revision: None,
             expires: None,
-            next: 0,
             retry: 0,
-            failures: 0,
             error: None,
             checked: None,
             missing: BTreeSet::new(),
@@ -431,7 +511,7 @@ impl Market {
         }
     }
     pub fn loading(&self) -> bool {
-        self.worker.is_some() || self.manual
+        self.mainland.worker.is_some() || self.hong_kong.worker.is_some() || self.manual
     }
 
     pub(crate) fn close_on(&self, symbol: &str, day: chrono::NaiveDate) -> Option<f64> {
@@ -441,10 +521,34 @@ impl Market {
         self.manual = self.session.is_ok();
     }
     pub fn status(&self, now: i64) -> &'static str {
-        self.session.as_ref().map_or("日历异常", |c| c.status(now))
+        let Ok(session) = self.session.as_ref() else {
+            return "日历异常";
+        };
+        let Some(symbol) = self.hong_kong.symbols.first() else {
+            return session.status(now);
+        };
+        let hk = session.for_symbol(symbol);
+        if self.mainland.symbols.is_empty() {
+            return hk.status(now);
+        }
+        match (session.open(now), hk.open(now)) {
+            (false, true) => "港股交易中",
+            (true, false) if session.status(now) == "交易中" => "内地交易中",
+            (true, true) if session.status(now) == "收盘集合竞价" => "内地竞价 · 港股交易中",
+            _ => session.status(now),
+        }
     }
     pub fn fresh(&self, now: i64, at: i64) -> bool {
         self.session.as_ref().is_ok_and(|c| c.fresh(now, at))
+    }
+    pub fn fresh_for(&self, symbol: &str, now: i64, at: i64) -> bool {
+        if symbol.starts_with("hk") {
+            self.session
+                .as_ref()
+                .is_ok_and(|c| c.for_symbol(symbol).fresh(now, at))
+        } else {
+            self.fresh(now, at)
+        }
     }
 
     /// Returns the next wakeup even when the pet and the main window are hidden.
@@ -454,6 +558,17 @@ impl Market {
         sync: &mut Background,
         wake: Waker,
         now: i64,
+    ) -> (Option<Delivery>, Option<i64>) {
+        self.tick_with(desk, sync, wake, now, fetch_async)
+    }
+
+    fn tick_with(
+        &mut self,
+        desk: &mut Desk,
+        sync: &mut Background,
+        wake: Waker,
+        now: i64,
+        mut request: impl FnMut(Vec<String>, Calendar, Waker) -> Result<Mailbox, String>,
     ) -> (Option<Delivery>, Option<i64>) {
         let paused = desk.data().preferences.market_paused;
         // UI frames are much more frequent than changes to the watch list.
@@ -472,9 +587,13 @@ impl Market {
             if self.watch != symbols || (self.watch.is_empty() && self.book.closes.has_data()) {
                 self.watch = symbols;
                 self.book.closes.retain(&self.watch);
-                self.worker = None;
-                self.next = 0;
-                self.failures = 0;
+                let (hk, mainland) = self
+                    .watch
+                    .iter()
+                    .cloned()
+                    .partition(|s| s.starts_with("hk"));
+                self.mainland.set_symbols(mainland, &mut self.missing);
+                self.hong_kong.set_symbols(hk, &mut self.missing);
                 self.error = self
                     .book
                     .closes
@@ -482,101 +601,87 @@ impl Market {
                     .err()
                     .map(|_| "本机收盘参考未能保存".to_owned());
                 self.checked = None;
-                self.missing.clear();
                 desk.quotes
                     .retain(|s, _| self.watch.binary_search(s).is_ok());
             }
         }
         if paused || self.watch.is_empty() {
-            self.worker = None;
+            self.mainland.pause();
+            self.hong_kong.pause();
             self.book.pending.clear();
             self.manual = false;
-            self.next = 0;
             self.error = None;
             self.missing.clear();
-            self.failures = 0;
             return (None, None);
         }
         let Ok(session) = self.session.as_ref() else {
             return (None, None);
         };
-        let open = session.open(now);
+        let was_waiting = !self.book.pending.is_empty();
+        let manual = std::mem::take(&mut self.manual);
+        let mut next = self.expires.unwrap_or(i64::MAX);
+        let mut open = false;
+        let mut changed = false;
+        for poll in [&mut self.mainland, &mut self.hong_kong] {
+            let Some(symbol) = poll.symbols.first() else {
+                continue;
+            };
+            let cal = session.for_symbol(symbol);
+            let trading = cal.open(now);
+            open |= trading;
+            if poll.receive(cal, now, &mut self.missing, |q| {
+                if desk.quotes.get(&q.symbol).is_some_and(|old| {
+                    old.at_ms > q.at_ms && (cal.fresh(now, old.at_ms) || !cal.fresh(now, q.at_ms))
+                }) {
+                    return;
+                }
+                self.book.observe(desk.data(), session, &q, now);
+                desk.quotes.insert(q.symbol.clone(), q);
+            }) {
+                self.checked = Some(now);
+                changed = true;
+            }
+            if poll.worker.is_none() && (manual || (trading && poll.next <= now)) {
+                changed = true;
+                poll.error = None;
+                // A retry isn't a quote. Clear a missing flag only when that
+                // symbol is actually returned, never on request initiation.
+                poll.next = now + PERIOD;
+                match request(poll.symbols.clone(), cal.clone(), wake.clone()) {
+                    Ok(rx) => poll.worker = Some(rx),
+                    Err(e) => {
+                        poll.error = Some(e);
+                        poll.next = cal.retry_deadline(now, MINUTE, PERIOD);
+                    }
+                }
+            }
+            if trading {
+                next = next.min(if poll.worker.is_some() && poll.next <= now {
+                    now + PERIOD
+                } else {
+                    poll.next
+                });
+            }
+        }
+        if changed {
+            self.error = self
+                .mainland
+                .error
+                .as_ref()
+                .or(self.hong_kong.error.as_ref())
+                .cloned();
+            if self.book.closes.save().is_err() {
+                self.error = Some("本机收盘参考未能保存".into());
+            }
+        }
         if !open {
             self.book.pending.clear();
-        }
-        let was_waiting = !self.book.pending.is_empty();
-        while let Some(rx) = &self.worker {
-            match rx.try_recv() {
-                Ok(reply) => {
-                    self.checked = Some(now);
-                    self.missing.extend(reply.symbols);
-                    match reply.result {
-                        Err(e) => self.error = Some(e),
-                        Ok(quotes) => {
-                            for q in quotes {
-                                if self.watch.binary_search(&q.symbol).is_err() {
-                                    continue;
-                                }
-                                self.missing.remove(&q.symbol);
-                                if desk.quotes.get(&q.symbol).is_some_and(|old| {
-                                    old.at_ms > q.at_ms
-                                        && (session.fresh(now, old.at_ms)
-                                            || !session.fresh(now, q.at_ms))
-                                }) {
-                                    continue;
-                                }
-                                self.book.observe(desk.data(), session, &q, now);
-                                desk.quotes.insert(q.symbol.clone(), q);
-                            }
-                            if self.book.closes.save().is_err() {
-                                self.error = Some("本机收盘参考未能保存".into());
-                            }
-                        }
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.worker = None;
-                    if self.missing.len() >= self.watch.len() {
-                        self.failures = (self.failures + 1).min(3);
-                        self.next = session.retry_deadline(
-                            now,
-                            (PERIOD << self.failures).min(MINUTE),
-                            PERIOD,
-                        );
-                    } else {
-                        self.failures = 0;
-                    }
-                }
-            }
-        }
-        if self.worker.is_none() && (self.manual || (open && self.next <= now)) {
-            self.manual = false;
-            self.error = None;
-            self.missing.clear();
-            self.next = now + PERIOD;
-            match fetch_async(self.watch.clone(), session.clone(), wake) {
-                Ok(rx) => self.worker = Some(rx),
-                Err(e) => {
-                    self.error = Some(e);
-                    self.next = session.retry_deadline(now, MINUTE, PERIOD);
-                }
-            }
-        }
-        if !open {
             let next = session
-                .next_open_ms(now)
+                .next_open_for(self.watch.iter().map(String::as_str), now)
                 .into_iter()
                 .chain(self.expires)
                 .min();
             return (None, next);
-        }
-        let mut next = self.next;
-        if self.worker.is_some() && next <= now {
-            next = now + PERIOD;
-        }
-        if let Some(expiry) = self.expires {
-            next = next.min(expiry);
         }
         let role = sync.market_role(desk, now);
         if !was_waiting

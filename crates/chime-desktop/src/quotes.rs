@@ -1,4 +1,4 @@
-//! Blocking A-share snapshots. The caller separately checks the exchange
+//! Blocking mainland and Hong Kong snapshots. The caller separately checks the exchange
 //! session and freshness before an observed quote can trigger an alert.
 use chrono::{FixedOffset, NaiveDate, NaiveDateTime};
 use serde::Serialize;
@@ -30,13 +30,28 @@ impl Quote {
     }
 }
 
-/// Send at most 50 unique symbols, in one batch per provider. Pass the
-/// exchange session and freshness check for live monitoring, or |_| true
-/// for a historical lookup. If neither provider has a usable quote, retain
-/// the latest stamped observation for display only. Absent or suspended
-/// symbols are never filled with a close.
-pub fn fetch(symbols: &[String], usable: impl Fn(i64) -> bool) -> Result<Vec<Quote>, String> {
-    fetch_with(symbols, usable, request)
+pub(crate) fn quote_preference<'a>(
+    cal: &'a crate::exchange::Calendar,
+    clock: impl Fn() -> i64 + 'a,
+) -> impl Fn(&str, i64) -> bool + 'a {
+    move |symbol, t| {
+        let venue = cal.for_symbol(symbol);
+        // A request can straddle the opening. Check when each reply arrives.
+        let now = clock();
+        // HK feeds can report the last continuous tick vs a later closing
+        // auction print. Outside trading, compare their actual timestamps.
+        venue.fresh(now, t) || (!symbol.starts_with("hk") && venue.recent_close(now, t))
+    }
+}
+
+/// The reader and background monitor use identical venue and source rules.
+/// Only lagging or missing instruments need a second lookup.
+pub fn fetch(symbols: &[String], cal: &crate::exchange::Calendar) -> Result<Vec<Quote>, String> {
+    fetch_by_symbol_with(
+        symbols,
+        quote_preference(cal, crate::calendar::now_ms),
+        request,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +60,15 @@ enum Provider {
     Sina,
 }
 
+enum FeedItem {
+    Trade(Quote),
+    Unavailable(String),
+}
+
 fn symbol_ok(s: &str) -> bool {
+    if let Some(code) = s.strip_prefix("hk") {
+        return chime_core::stock::is_hk_code(code);
+    }
     s.len() == 8
         && matches!(s.get(..2), Some("sh" | "sz" | "bj"))
         && s[2..].bytes().all(|b| b.is_ascii_digit())
@@ -69,7 +92,7 @@ fn timestamp(raw: &str, fmt: &str) -> Option<i64> {
 }
 
 impl Provider {
-    fn parse(self, raw: &[u8], latest_ms: i64) -> Option<Quote> {
+    fn parse(self, raw: &[u8], latest_ms: i64) -> Option<FeedItem> {
         if raw.len() > 4096 {
             return None;
         }
@@ -86,13 +109,26 @@ impl Provider {
                 if f.len() < 41
                     || !matches!(
                         (symbol.get(..2)?, f[0]),
-                        ("sh", "1") | ("sz", "51") | ("bj", "62")
+                        ("sh", "1") | ("sz", "51") | ("bj", "62") | ("hk", "100")
                     )
                     || symbol.get(2..) != Some(f[2])
-                    || !f[40].trim().is_empty()
                 {
                     return None;
                 }
+                if !f[40].trim().is_empty() {
+                    return Some(FeedItem::Unavailable(symbol.to_owned()));
+                }
+                let format = if symbol.starts_with("hk") {
+                    // The real-time backup lacks a currency field. A known
+                    // mismatch or trading halt must not become a live price
+                    // just because another provider returns a numeric value.
+                    if *f.get(75)? != "HKD" {
+                        return Some(FeedItem::Unavailable(symbol.to_owned()));
+                    }
+                    "%Y/%m/%d %H:%M:%S"
+                } else {
+                    "%Y%m%d%H%M%S"
+                };
                 positive(f[6])?;
                 (
                     symbol,
@@ -100,14 +136,34 @@ impl Provider {
                     f[3],
                     positive(f[5])?,
                     positive(f[4]),
-                    timestamp(f[30], "%Y%m%d%H%M%S")?,
+                    timestamp(f[30], format)?,
                     "tencent",
+                )
+            }
+            Self::Sina if left.starts_with("var hq_str_rt_hk") => {
+                // The plain hk feed may only carry a minute stamp. Never
+                // infer seconds or replace them with the request time.
+                let symbol = left.strip_prefix("var hq_str_rt_")?;
+                let f: Vec<_> = payload.split(',').collect();
+                if f.len() < 19 {
+                    return None;
+                }
+                positive(f[12])?;
+                let at_ms = timestamp(&format!("{} {}", f[17], f[18]), "%Y/%m/%d %H:%M:%S")?;
+                (
+                    symbol,
+                    f[1],
+                    f[6],
+                    positive(f[2])?,
+                    positive(f[3]),
+                    at_ms,
+                    "sina",
                 )
             }
             Self::Sina => {
                 let symbol = left.strip_prefix("var hq_str_")?;
                 let f: Vec<_> = payload.split(',').collect();
-                if f.len() < 33 || f[32] != "00" {
+                if symbol.starts_with("hk") || f.len() < 33 || f[32] != "00" {
                     return None;
                 }
                 positive(f[8])?;
@@ -125,6 +181,9 @@ impl Provider {
         };
         let name = name.trim();
         if !symbol_ok(symbol)
+            || price.split_once('.').is_some_and(|(_, digits)| {
+                digits.trim_end_matches('0').len() > chime_core::stock::price_decimals(symbol)
+            })
             || at_ms > latest_ms
             || name.is_empty()
             || name.len() > 128
@@ -132,7 +191,7 @@ impl Provider {
         {
             return None;
         }
-        Some(Quote {
+        Some(FeedItem::Trade(Quote {
             symbol: symbol.into(),
             name: name.into(),
             price: positive(price)?,
@@ -140,19 +199,28 @@ impl Provider {
             previous_close,
             at_ms,
             source: source.into(),
-        })
+        }))
     }
 }
 
+#[cfg(test)]
 fn fetch_with(
     symbols: &[String],
     usable: impl Fn(i64) -> bool,
+    get: impl FnMut(Provider, &[&str]) -> Result<Vec<u8>, &'static str>,
+) -> Result<Vec<Quote>, String> {
+    fetch_by_symbol_with(symbols, |_, at| usable(at), get)
+}
+
+fn fetch_by_symbol_with(
+    symbols: &[String],
+    usable: impl Fn(&str, i64) -> bool,
     mut get: impl FnMut(Provider, &[&str]) -> Result<Vec<u8>, &'static str>,
 ) -> Result<Vec<Quote>, String> {
     let mut batch = Vec::new();
     for symbol in symbols {
         if !symbol_ok(symbol) {
-            return Err("需要 sh、sz 或 bj 和 6 位数字".into());
+            return Err("请提供沪深北六位代码或港股五位港币柜台代码和市场前缀".into());
         }
         if !batch.contains(&symbol.as_str()) {
             batch.push(symbol.as_str());
@@ -176,16 +244,24 @@ fn fetch_with(
             }
         };
         let latest = chrono::Utc::now().timestamp_millis() + 10_000;
-        for q in body
+        for item in body
             .split(|&b| b == b';')
             .filter_map(|row| provider.parse(row, latest))
         {
+            let q = match item {
+                FeedItem::Trade(q) => q,
+                FeedItem::Unavailable(symbol) => {
+                    pending.retain(|s| *s != symbol);
+                    book.remove(&symbol);
+                    continue;
+                }
+            };
             if !pending.contains(&q.symbol.as_str()) {
                 continue;
             }
             // A provider's clock may run ahead. Rank usable snapshots first,
             // then prefer the newest timestamp within that class.
-            let valid = usable(q.at_ms);
+            let valid = usable(&q.symbol, q.at_ms);
             if book
                 .get(&q.symbol)
                 .is_none_or(|(ok, prev)| (*ok, prev.at_ms) < (valid, q.at_ms))
@@ -212,7 +288,7 @@ fn fetch_with(
 /// Historical bars and live ticks must remain different types. In particular,
 /// a provider's last update time after 15:00 is not an exchange print time.
 pub(crate) fn fetch_close(symbol: &str, day: NaiveDate) -> Option<f64> {
-    if !symbol_ok(symbol) {
+    if symbol.starts_with("hk") || !symbol_ok(symbol) {
         return None;
     }
     let url = format!(
@@ -249,7 +325,17 @@ fn request(provider: Provider, symbols: &[&str]) -> Result<Vec<u8>, &'static str
         Provider::Tencent => ("https://qt.gtimg.cn/q=", "https://gu.qq.com/"),
         Provider::Sina => ("https://hq.sinajs.cn/list=", "https://finance.sina.com.cn/"),
     };
-    get(&format!("{url}{}", symbols.join(",")), referer)
+    let mut query = String::from(url);
+    for (index, symbol) in symbols.iter().enumerate() {
+        if index != 0 {
+            query.push(',');
+        }
+        if provider == Provider::Sina && symbol.starts_with("hk") {
+            query.push_str("rt_");
+        }
+        query.push_str(symbol);
+    }
+    get(&query, referer)
 }
 
 fn get(url: &str, referer: &str) -> Result<Vec<u8>, &'static str> {
@@ -316,6 +402,181 @@ fn get(url: &str, referer: &str) -> Result<Vec<u8>, &'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn explicit_non_hkd_or_suspended_primary_is_not_overridden_by_a_currency_blind_fallback() {
+        let symbols = ["hk00700".into(), "sh510300".into()];
+        for bad in [
+            hkd_tick().replace("~HKD~", "~CNY~"),
+            hkd_tick().replace("~HKD~", "~USD~"),
+            hkd_tick().replace("~302.400~~~~~~", "~302.400~~~~~~S"),
+        ] {
+            let got = fetch_with(
+                &symbols,
+                |_| true,
+                |provider, _| {
+                    Ok(match provider {
+                        Provider::Tencent => format!("{bad}{ETF}").into_bytes(),
+                        Provider::Sina => SINA_HK.as_bytes().to_vec(),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                got.iter().map(|q| q.symbol.as_str()).collect::<Vec<_>>(),
+                ["sh510300"]
+            );
+        }
+    }
+
+    #[test]
+    fn stale_hong_kong_price_is_replaced_without_disturbing_a_mainland_close() {
+        let symbols = ["hk00700".into(), "sh510300".into(), "hk00700".into()];
+        let received = fetch_by_symbol_with(
+            &symbols,
+            |symbol, timestamp| symbol == "sh510300" || timestamp >= AT,
+            |provider, _| {
+                Ok(match provider {
+                    Provider::Tencent => {
+                        format!("{}{}", ETF, hkd_tick().replace("10:20:30", "10:05:30"))
+                            .into_bytes()
+                    }
+                    Provider::Sina => {
+                        format!("{}{}", SINA_HK, SINA.replace("sz159915", "sh510300")).into_bytes()
+                    }
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(
+            (
+                received[0].symbol.as_str(),
+                received[0].source.as_str(),
+                received[0].price
+            ),
+            ("hk00700", "sina", 309.0)
+        );
+        assert_eq!(
+            (
+                received[1].symbol.as_str(),
+                received[1].source.as_str(),
+                received[1].price
+            ),
+            ("sh510300", "tencent", 3.978)
+        );
+        for counter in [
+            "hk00000",
+            "hk09074",
+            "hk09730",
+            "hk09849",
+            "hk80700",
+            "hk90700",
+            "hk700",
+            "hk000700",
+            "hk00,00",
+            "rt_hk00700",
+        ] {
+            assert!(fetch(&[counter.into()], &crate::exchange::Calendar::default()).is_err());
+        }
+    }
+
+    const SINA_HK: &str = r#"var hq_str_rt_hk00700="HK SAMPLE,港股示例,306.800,305.600,311.600,305.800,309.000,3.400,1.113,308.800,309.100,305600.000,990,12.065,0.000,633.641,303.000,2024/06/06,10:20:30,100|0,N|Y|Y,308.800|301.000|316.600,0|||0.000|0.000|0.000, |0,Y";"#;
+
+    #[test]
+    fn hong_kong_fallback_uses_only_timestamped_rt_quotes_and_rejects_mainland_layout() {
+        let fetch = |body: String| {
+            fetch_with(
+                &["hk00700".into()],
+                |_| true,
+                |provider, _| {
+                    if provider == Provider::Tencent {
+                        return Err("unavailable");
+                    }
+                    Ok(body.as_bytes().to_vec())
+                },
+            )
+        };
+        let result = fetch(SINA_HK.into()).unwrap();
+        let q = &result[0];
+        assert_eq!(
+            (q.symbol.as_str(), q.name.as_str()),
+            ("hk00700", "港股示例")
+        );
+        assert_eq!(q.source, "sina");
+        assert_eq!(
+            (q.open, q.previous_close, q.price, q.at_ms),
+            (306.8, Some(305.6), 309., AT)
+        );
+        for bad in [
+            SINA_HK.replace("rt_hk00700", "hk00700"),
+            SINA_HK.replace("00700", "00701"),
+            SINA_HK.replace("10:20:30", "10:20"),
+            SINA_HK.replace("306.800", "0"),
+            SINA_HK.replace(",990,", ",0,"),
+            SINA_HK.replace(",309.000,", ",0,"),
+            SINA_HK.replace("2024/06/06", "2024/02/30"),
+            SINA_HK.replace("2024/06/06", "2099/01/01"),
+            SINA.replace("sz159915", "hk00700"),
+        ] {
+            assert!(fetch(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    fn hkd_tick() -> String {
+        let mut f = vec![""; 78];
+        for (i, value) in [
+            (0, "100"),
+            (1, "港股示例"),
+            (2, "00700"),
+            (3, "303.100"),
+            (4, "304.600"),
+            (5, "304.100"),
+            (6, "1200.0"),
+            (30, "2024/06/06 10:20:30"),
+            (33, "305.500"),
+            (34, "302.400"),
+            (63, "GP"),
+            (75, "HKD"),
+            (76, "1"),
+            (77, "50"),
+        ] {
+            f[i] = value;
+        }
+        format!(r#"v_hk00700="{}";"#, f.join("~"))
+    }
+
+    #[test]
+    fn tencent_quotes_accept_only_matching_hkd_counters_with_traded_volume_and_seconds() {
+        let fetch = |body: String| {
+            fetch_with(
+                &["hk00700".into()],
+                |_| true,
+                |_, _| Ok(body.as_bytes().to_vec()),
+            )
+        };
+        let raw = hkd_tick();
+        let got = fetch(raw.clone()).unwrap();
+        assert_eq!(got[0].symbol, "hk00700");
+        assert_eq!(got[0].name, "港股示例");
+        assert_eq!(got[0].price, 303.1);
+        assert_eq!(got[0].open, 304.1);
+        assert_eq!(got[0].previous_close, Some(304.6));
+        assert_eq!(got[0].at_ms, AT);
+        for bad in [
+            raw.replace("00700~", "00705~"),
+            raw.replace("100~港股", "1~港股"),
+            raw.replace("~HKD~", "~CNY~"),
+            raw.replace("~HKD~", "~USD~"),
+            raw.replace("10:20:30", "10:20"),
+            raw.replace("~1200.0~", "~0~"),
+            raw.replace("~304.100~", "~0~"),
+            raw.replace("~303.100~", "~NaN~"),
+            raw.replace("~302.400~~~~~~", "~302.400~~~~~~S"),
+        ] {
+            assert!(fetch(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
     const AT: i64 = 1_717_640_430_000;
     const ETF: &str = r#"v_sh510300="1~沪深300ETF~510300~3.978~4.006~4.002~9364673~4~5~3.978~6~3.977~7~3.976~8~3.975~9~3.974~6~3.979~2~3.980~7~3.981~3~3.982~8~3.983~6~~20240606102030~-0.028~-0.70~4.026~3.978~~1~2~3~~~";"#;
     const SINA: &str = r#"var hq_str_sz159915="创业板,2.247,2.255,2.206,2.265,2.206,2.206,2.207,10,120,100,2.206,2,2.205,3,2.204,4,2.203,5,2.202,6,2.207,7,2.208,8,2.209,9,2.210,100,2.211,2024-06-06,10:20:30,00,D";"#;
@@ -324,7 +585,12 @@ mod tests {
     #[test]
     #[ignore = "requires HTTPS access to both quote providers"]
     fn public_exchange_snapshots() {
-        let symbols = ["sh510300".into(), "sz159915".into(), "bj920001".into()];
+        let symbols = [
+            "sh510300".into(),
+            "sz159915".into(),
+            "bj920001".into(),
+            "hk00700".into(),
+        ];
         for provider in [Provider::Tencent, Provider::Sina] {
             let quotes = fetch_with(
                 &symbols,
@@ -365,7 +631,48 @@ mod tests {
         }
         let too_many: Vec<_> = (1..=51).map(|i| format!("sh{i:06}")).collect();
         assert!(fetch_with(&too_many, |_| true, no_request).is_err());
-        assert_eq!(fetch(&[], |_| true), Ok(Vec::new()));
+        assert_eq!(
+            fetch(&[], &crate::exchange::Calendar::default()),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn provider_halt_is_not_overruled_by_a_conflicting_secondary_snapshot() {
+        let result = fetch_with(
+            &["sh510300".into()],
+            |_| true,
+            |provider, _| {
+                Ok(match provider {
+                    Provider::Tencent => ETF.replace("~~~", "~~S~"),
+                    Provider::Sina => SINA.replace("sz159915", "sh510300"),
+                }
+                .into_bytes())
+            },
+        );
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn instruments_never_trigger_on_digits_beyond_the_displayed_precision() {
+        for (provider, bad) in [
+            (
+                Provider::Tencent,
+                hkd_tick().replace("~303.100~", "~303.1001~"),
+            ),
+            (Provider::Sina, SINA_HK.replace(",309.000,", ",309.0009,")),
+            (Provider::Tencent, ETF.replace("~3.978~", "~3.9785~")),
+            (Provider::Sina, SINA.replace("sz159915", "sz000001")),
+        ] {
+            assert!(provider
+                .parse(bad.as_bytes().strip_suffix(b";").unwrap(), i64::MAX)
+                .is_none());
+        }
+        let padded = hkd_tick().replace("~303.100~", "~303.100000~");
+        assert!(matches!(
+            Provider::Tencent.parse(padded.as_bytes().strip_suffix(b";").unwrap(), i64::MAX),
+            Some(FeedItem::Trade(_))
+        ));
     }
 
     #[test]
@@ -430,7 +737,9 @@ mod tests {
                     return Ok(format!("{stale}\n{ETF}").into_bytes());
                 }
                 assert_eq!(batch, ["sz159915", "bj920001"]);
-                let other = SINA.replace("sz159915", "bj920001");
+                let other = SINA
+                    .replace("sz159915", "bj920001")
+                    .replace("2.206", "2.210");
                 let extra = SINA.replace("sz159915", "sh510300");
                 Ok(format!("{other}\r\n{SINA}\n{extra}").into_bytes())
             },
@@ -446,6 +755,7 @@ mod tests {
         assert_eq!(result[1].price, 3.978);
         assert_eq!(result[1].source, "tencent");
         assert_eq!(result[2].symbol, "bj920001");
+        assert_eq!(result[2].price, 2.21);
     }
 
     #[test]

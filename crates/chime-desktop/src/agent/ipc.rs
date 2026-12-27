@@ -389,6 +389,43 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_research_confirmation_cannot_execute_when_the_desktop_wakes_late() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::local(root.path().to_owned());
+        let owner = claim(&profile.dir).unwrap().unwrap();
+        let mut desk = profile.open(now_ms()).unwrap();
+        let before = fs::read(desk.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = Server::start(
+            &owner,
+            cpui::Waker::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let version = desk.data().journal.version();
+        let path = profile.dir.clone();
+        let end = now_ms() + 120;
+        let t = thread::spawn(move || {
+            let req = Request {
+                action: "price.add_many".into(),
+                params: json!({"rules":[{"id":"trial","code":"00700","direction":"buy_below","target_price":301.1}]}),
+                actor: Some("research-watch:test-device".into()),
+                request_id: Some("example".into()),
+                if_version: Some(version),
+                deadline_ms: Some(end),
+            };
+            submit(&Profile::local(path), req, true).unwrap()
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        server.drain(&mut desk, &mut Market::new(&profile.dir));
+        assert_eq!(t.join().unwrap()["error"]["code"], "deadline_elapsed");
+        assert!(desk.data().alerts.is_empty());
+        assert_eq!(before, fs::read(desk.path()).unwrap());
+    }
+
+    #[test]
     fn headless_cli_without_a_display_and_gui_share_one_writer() {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::local(root.path().join("subdirectory".repeat(12)));

@@ -12,6 +12,41 @@ fn rule(id: &str, price: f64) -> StockAlertRecord {
 }
 
 #[test]
+fn hong_kong_rules_replay_alongside_mainland_codes_without_aliases() {
+    let mut original = rule("mainland", 7.15);
+    original.code = "000700".into();
+    original.market_symbol = "sz000700".into();
+    let mut hk = rule("hong-kong", 6.735);
+    hk.code = "00700".into();
+    hk.market_symbol = "hk00700".into();
+    let mut book = vec![original.clone()];
+    let batch = PriceDelta::between(&[], &[hk.clone()]).unwrap();
+    batch.apply(&mut book).unwrap();
+    batch.apply(&mut book).unwrap();
+    assert_eq!(book, [original, hk.clone()]);
+    for (code, symbol) in [
+        ("00700", "sz00700"),
+        ("000700", "hk000700"),
+        ("00700", "hk00005"),
+        ("00000", "hk00000"),
+        ("80700", "hk80700"),
+        ("90001", "hk90001"),
+        ("7O000", "hk7O000"),
+    ] {
+        let mut malformed = hk.clone();
+        malformed.id = "invalid".into();
+        malformed.code = code.into();
+        malformed.market_symbol = symbol.into();
+        let unchanged = book.clone();
+        assert!(PriceDelta::between(&[], &[malformed])
+            .unwrap()
+            .apply(&mut book)
+            .is_err());
+        assert_eq!(book, unchanged);
+    }
+}
+
+#[test]
 fn bootstrap_and_replay_independent_levels_with_a_small_delta() {
     let initial = [rule("first", 3.95), rule("second", 3.85)];
     let mut book = Vec::new();

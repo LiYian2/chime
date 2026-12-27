@@ -6,6 +6,307 @@ use crate::{
 };
 use serde_json::json;
 
+#[test]
+fn delayed_or_lost_hong_kong_quotes_never_trigger_or_refresh_until_a_new_trade_arrives() {
+    let root = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(root.path().to_owned()).open(at()).unwrap();
+    let mut market = Market::new(root.path());
+    let mut background = Background::default();
+    hk_rule(&mut desk);
+    let now = at() + 5 * HOUR + 20 * MINUTE;
+    let old = now - 15 * MINUTE;
+    let mut feed = |m: &mut Market, d: &mut Desk, time| {
+        m.tick_with(
+            d,
+            &mut background,
+            Waker::new(|| {}),
+            time,
+            |symbols, _, _| {
+                let (tx, rx) = mpsc::channel();
+                let result = match time - now {
+                    0 => Ok(vec![hk_quote(old)]),
+                    PERIOD => Err("行情连接失败".into()),
+                    _ => Ok(vec![hk_quote(time)]),
+                };
+                tx.send(Batch { symbols, result }).unwrap();
+                Ok(rx)
+            },
+        )
+    };
+    for t in [now, now + 1, now + PERIOD] {
+        assert!(feed(&mut market, &mut desk, t).0.is_none());
+    }
+    let (alert, retry) = feed(&mut market, &mut desk, now + PERIOD + 1);
+    assert!(alert.is_none());
+    let retry = retry.unwrap();
+    assert!(retry > now + PERIOD * 2);
+    assert_eq!(desk.quotes["hk00700"].at_ms, old);
+    assert!(!market.fresh_for("hk00700", retry, old));
+    assert!(market.missing.contains("hk00700") && market.error.is_some());
+    assert!(feed(&mut market, &mut desk, retry).0.is_none());
+    assert!(market.loading() && market.missing.contains("hk00700"));
+    assert!(desk.data().alerts[0].triggered_at_ms.is_none());
+    let alert = feed(&mut market, &mut desk, retry + 1).0.unwrap();
+    assert_eq!(alert.ids, ["HK"]);
+    assert!(market.missing.is_empty() && market.error.is_none());
+    assert_eq!(desk.quotes["hk00700"].at_ms, retry);
+}
+
+#[test]
+fn a_slow_mainland_response_does_not_delay_hong_kong_or_query_a_closed_venue() {
+    let root = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(root.path().to_owned()).open(at()).unwrap();
+    let mut market = Market::new(root.path());
+    let mut sync = Background::default();
+    seed(&mut desk).unwrap();
+    hk_rule(&mut desk);
+    let (tx, mainland) = mpsc::channel();
+    let mut mainland = Some(mainland);
+    // Replace the external feed only. Keep mainland waiting while a real
+    // monitor receives and commits the other market's current trade.
+    let mut tick = |now| {
+        market.tick_with(
+            &mut desk,
+            &mut sync,
+            Waker::new(|| {}),
+            now,
+            |symbols, _, _| {
+                if symbols == ["sh510300"] {
+                    return Ok(mainland.take().expect("mainland is closed after three"));
+                }
+                assert_eq!(symbols, ["hk00700"]);
+                let (tx, rx) = mpsc::channel();
+                tx.send(Batch {
+                    symbols,
+                    result: Ok(vec![hk_quote(now)]),
+                })
+                .unwrap();
+                Ok(rx)
+            },
+        )
+    };
+    let t = at();
+    assert!(tick(t).0.is_none());
+    assert_eq!(tick(t + 1).0.unwrap().ids, ["HK"]);
+    tx.send(Batch {
+        symbols: vec!["sh510300".into()],
+        result: Ok(vec![quote(t + 2, 3.95)]),
+    })
+    .unwrap();
+    drop(tx);
+    assert_eq!(tick(t + 2).0.unwrap().ids, ["A"]);
+    let late = t + 5 * HOUR + 30 * MINUTE;
+    assert!(tick(late).0.is_none());
+    assert!(tick(late + 1).0.is_none());
+    assert_eq!(desk.quotes["hk00700"].at_ms, late);
+    assert_eq!(desk.quotes["sh510300"].at_ms, t + 2);
+}
+
+#[test]
+fn hong_kong_only_wake_skips_the_mainland_friday_while_mixed_watches_do_not() {
+    let root = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(root.path().to_owned()).open(at()).unwrap();
+    let mut market = Market::new(root.path());
+    let mut sync = Background::default();
+    let after_hk_half_day = at() - 4 * DAY + 6 * HOUR;
+    hk_rule(&mut desk);
+    assert_eq!(
+        market.tick(&mut desk, &mut sync, Waker::new(|| {}), after_hk_half_day),
+        (None, Some(at() - 30 * MINUTE))
+    );
+    assert!(!market.loading());
+    seed(&mut desk).unwrap();
+    assert_eq!(
+        market.tick(&mut desk, &mut sync, Waker::new(|| {}), after_hk_half_day),
+        (None, Some(at() - 3 * DAY - 30 * MINUTE))
+    );
+    assert!(!market.loading());
+}
+
+#[test]
+fn monitor_separates_active_hong_kong_from_closed_mainland_symbols() {
+    let path = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(path.path().into()).open(at()).unwrap();
+    let mut market = Market::new(path.path());
+    seed(&mut desk).unwrap();
+    hk_rule(&mut desk);
+    let mut sync = Background::default();
+    // Sunday populates the watch list without performing network work.
+    market.tick(&mut desk, &mut sync, Waker::new(|| {}), at() - DAY);
+    let hk_only = at() + 5 * HOUR + 30 * MINUTE;
+    desk.quotes
+        .insert("hk00700".into(), hk_quote(hk_only - 15 * MINUTE));
+    desk.quotes
+        .insert("sh510300".into(), quote(hk_only - 30 * MINUTE, 3.95));
+    let report = prices::monitor(&desk, Some(&market), hk_only);
+    assert_eq!(report["quote_states"]["hk00700"], "delayed");
+    assert_eq!(report["quote_states"]["sh510300"], "closed");
+    assert_eq!(
+        prices::monitor(&desk, Some(&market), hk_only + 6 * MINUTE)["quote_states"]["hk00700"],
+        "stale"
+    );
+    assert!(market.fresh_for("hk00700", hk_only, hk_only));
+    assert!(!market.fresh_for("sh510300", hk_only, hk_only));
+    assert_eq!(market.status(hk_only), "港股交易中");
+    let mainland_only = at() - 3 * DAY;
+    assert!(!market.fresh_for("hk00700", mainland_only, mainland_only));
+    assert!(market.fresh_for("sh510300", mainland_only, mainland_only));
+    assert_eq!(market.status(mainland_only), "内地交易中");
+    assert!(!market.loading());
+}
+
+#[test]
+fn mainland_digests_and_previous_close_requests_exclude_ongoing_hong_kong_trading() {
+    use crate::briefing::{report, Slot};
+    let root = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(root.path().to_owned()).open(at()).unwrap();
+    seed(&mut desk).unwrap();
+    hk_rule(&mut desk);
+    let mut market = Market::new(root.path());
+    let morning = at() - 50 * MINUTE;
+    assert_eq!(
+        market.reference_request(&desk, morning).unwrap().1,
+        ["sh510300"]
+    );
+    assert_eq!(
+        report(&desk, &market, Slot::Morning, morning)
+            .unwrap()
+            .missing,
+        2
+    );
+    let t = at() + 5 * HOUR - 5 * MINUTE;
+    let tick = hk_quote(t);
+    market
+        .book
+        .observe(desk.data(), &Calendar::default(), &tick, t);
+    let notice = market
+        .book
+        .settle(&mut desk, &Calendar::default(), Role::Local, t)
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(notice.ids, ["HK"]);
+    desk.quotes.insert(tick.symbol.clone(), tick);
+    let focus = report(&desk, &market, Slot::Focus, t).unwrap();
+    assert!(focus.near.is_empty() && focus.pending.is_empty());
+    assert!(report(&desk, &market, Slot::Close, t + 10 * MINUTE)
+        .unwrap()
+        .touched
+        .is_empty());
+    assert!(desk
+        .data()
+        .alerts
+        .last()
+        .unwrap()
+        .outstanding(t + 10 * MINUTE));
+}
+
+#[test]
+fn hk_backup_near_noon_mentions_hkd_and_does_not_wait_into_lunch() {
+    let root = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(root.path().to_owned()).open(at()).unwrap();
+    hk_rule(&mut desk);
+    let calendars = Calendar::default();
+    let mut book = Book::default();
+    let noon = at() + 2 * HOUR;
+    let tick = noon - 9_000;
+    book.observe(desk.data(), &calendars, &hk_quote(tick), tick);
+    let (msg, due) = book
+        .settle(&mut desk, &calendars, Role::Backup, tick)
+        .unwrap();
+    assert_eq!(msg, None);
+    let due = due.unwrap();
+    assert!(tick < due && due < noon);
+    let msg = book
+        .settle(&mut desk, &calendars, Role::Backup, due)
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(msg.title.contains("HKD"));
+    assert!(msg.body.contains("HKD"));
+}
+
+fn hk_rule(d: &mut Desk) {
+    d.save(at() - 1000, |w, s| {
+        prices::write(
+            "price.add",
+            json!({"code":"00700","id":"HK","direction":"buy_below","target_price":354.125,"buffer_percent":0}),
+            w,
+            s,
+        )?;
+        Ok(())
+    }).unwrap();
+}
+
+fn hk_quote(t: i64) -> Quote {
+    Quote {
+        symbol: "hk00700".into(),
+        name: "港股示例".into(),
+        ..quote(t, 354.125)
+    }
+}
+
+#[test]
+fn hk_after_three_delivery_has_independent_ack_and_stale_or_auction_prices_never_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Profile::local(dir.path().join("a")).open(at()).unwrap();
+    let mut b = Profile::local(dir.path().join("b")).open(at()).unwrap();
+    seed(&mut a).unwrap();
+    hk_rule(&mut a);
+    sync(&a, &mut b);
+    let calendars = Calendar::default();
+    let mut main = Book::default();
+    let mut backup = Book::default();
+    let t = at() + 5 * HOUR + 30 * MINUTE;
+    for (now, tick) in [
+        (at() - 3 * DAY, at() - 3 * DAY), // public holiday only in Hong Kong
+        (at() - 4 * DAY + 3 * HOUR, at() - 4 * DAY + 3 * HOUR), // half day
+        (t, t - 15 * MINUTE),
+        (t, t + 5001),
+        (t + 30 * MINUTE, t + 30 * MINUTE),
+    ] {
+        main.observe(a.data(), &calendars, &hk_quote(tick), now);
+        assert_eq!(
+            main.settle(&mut a, &calendars, Role::Local, now).unwrap(),
+            (None, None)
+        );
+    }
+    main.observe(a.data(), &calendars, &quote(t, 3.80), t);
+    main.observe(a.data(), &calendars, &hk_quote(t), t);
+    backup.observe(b.data(), &calendars, &hk_quote(t), t);
+    assert_eq!(
+        backup.settle(&mut b, &calendars, Role::Backup, t).unwrap(),
+        (None, Some(t + GRACE))
+    );
+    let delivered = main
+        .settle(&mut a, &calendars, Role::Primary, t)
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(delivered.ids, ["HK"]);
+    assert!(delivered.body.contains("354.125"));
+    sync(&a, &mut b);
+    assert_eq!(
+        backup
+            .settle(&mut b, &calendars, Role::Backup, t + GRACE)
+            .unwrap(),
+        (None, None)
+    );
+    b.save(t + GRACE + 1, |w, s| {
+        prices::write(
+            "price.ack",
+            json!({"id":"HK","expected_triggered_at_ms":t}),
+            w,
+            s,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    sync(&b, &mut a);
+    assert_eq!(a.data().alerts, b.data().alerts);
+    assert!(!a.data().alerts.iter().any(|r| r.outstanding(t + GRACE + 2)));
+}
+
 fn at() -> i64 {
     chrono::DateTime::parse_from_rfc3339("2026-12-28T10:00:00+08:00")
         .unwrap()
@@ -869,7 +1170,7 @@ fn scheduler_cancels_pending_work_on_pause_and_does_not_poll_during_closure() {
     assert_eq!(monitor.watch, ["sh510300"]);
     assert!(!monitor.loading());
     let (tx, rx) = mpsc::channel();
-    monitor.worker = Some(rx);
+    monitor.mainland.worker = Some(rx);
     tx.send(Batch {
         symbols: monitor.watch.clone(),
         result: Ok(vec![quote(at(), 3.95)]),
@@ -1051,6 +1352,19 @@ fn real_relay_failover() -> Result<(), String> {
 #[test]
 #[ignore = "Requires a fresh two-device trial, real network and CHIME_EXPECT_LIVE=0 or 1"]
 fn real_market_pair() -> Result<(), String> {
+    live_pair_for("sh510300")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "Requires a separate fresh paired trial and a live or closed Hong Kong feed"]
+fn real_hong_kong_pair() -> Result<(), String> {
+    live_pair_for("hk00700")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn live_pair_for(symbol: &str) -> Result<(), String> {
+    use crate::calendar::now_ms;
     use std::time::{Duration, Instant};
 
     let live = match std::env::var("CHIME_EXPECT_LIVE").as_deref() {
@@ -1060,7 +1374,15 @@ fn real_market_pair() -> Result<(), String> {
     };
     let (mut d, primary, side) = paired_trial(now_ms())?;
     let mut market = Market::new(d.path().parent().unwrap());
-    assert_eq!(market.session.as_ref().unwrap().open(now_ms()), live);
+    assert_eq!(
+        market
+            .session
+            .as_ref()
+            .unwrap()
+            .for_symbol(symbol)
+            .open(now_ms()),
+        live
+    );
     let mut bg = Background::default();
     let (tx, rx) = mpsc::channel();
     let wake = Waker::new(move || {
@@ -1078,10 +1400,10 @@ fn real_market_pair() -> Result<(), String> {
             market.error, bg.error, bg.report);
         bg.update(&mut d, wake.clone(), now);
         if primary && d.data().alerts.is_empty() && bg.report.as_ref().is_some_and(|r| r.online) {
-            // A test-only level below any positive ETF print exercises the
+            // A test-only level below the instrument's usual prints exercises the
             // real signal path without a simulated tick or a brokerage API.
             d.save(now, |w, s| {
-                let rule = json!({"id":"trial","code":"510300","direction":"sell_above","target_price":0.001});
+                let rule = json!({"id":"trial","code":&symbol[2..],"direction":"sell_above","target_price":0.001});
                 prices::write("price.add",rule,w,s)
             })?;
         }
@@ -1096,13 +1418,13 @@ fn real_market_pair() -> Result<(), String> {
             assert_eq!(n.ids, ["trial"]);
             delivered += 1;
         }
-        if let Some(q) = d.quotes.get("sh510300") {
-            let fresh = market.fresh(now, q.at_ms);
+        if let Some(q) = d.quotes.get(symbol) {
+            let fresh = market.fresh_for(symbol, now, q.at_ms);
             if !live || fresh {
                 assert_eq!(fresh, live);
                 if prints.insert(q.at_ms) {
                     println!(
-                        "{side} independently read {} {} fresh={fresh} lag_ms={}",
+                        "{side} independently read {symbol} {} {} fresh={fresh} lag_ms={}",
                         q.source,
                         q.at_ms,
                         now - q.at_ms
@@ -1160,13 +1482,13 @@ fn failed_batches_still_retry_within_the_final_print_window() {
     for t in [close - 10_000, close + 1000] {
         let (tx, rx) = mpsc::channel();
         drop(tx);
-        m.worker = Some(rx);
-        m.failures = 2;
+        m.mainland.worker = Some(rx);
+        m.mainland.failures = 2;
         m.missing.insert("sh510300".to_owned());
         let (notice, next) = m.tick(&mut d, &mut bg, Waker::new(|| {}), t);
         assert!(notice.is_none() && !m.loading());
         assert_eq!(next, Some(if t < close { close } else { t + PERIOD }));
-        assert_eq!(next, Some(m.next));
+        assert_eq!(next, Some(m.mainland.next));
     }
 }
 

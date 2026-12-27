@@ -1,4 +1,14 @@
-/// Normalizes A-share stock and ETF/LOF/REIT codes into exchange-prefixed symbols
+/// Five-digit HKD counters supported by both Hong Kong quote feeds.
+/// In particular, RMB and USD counters must not turn into HKD prices.
+pub fn is_hk_code(code: &str) -> bool {
+    code.len() == 5 && code.starts_with('0') && code != "00000"
+        && code.bytes().all(|b| b.is_ascii_digit())
+        // HKEX Stock Code Allocation Plan, March 2026, page 2.
+        && !("09000"..="09599").contains(&code)
+        && !("09700"..="09849").contains(&code)
+}
+
+/// Normalizes mainland and Hong Kong codes into exchange-prefixed symbols
 /// such as `sh600519`, `sh510300`, `sh520500`, `sz159915`, `bj832982`.
 /// Tolerates spaces, dots, dashes, and prefix/suffix markets (`"sh 510300"`, `"510300.SH"`).
 pub fn normalize_symbol(raw: &str) -> String {
@@ -8,6 +18,13 @@ pub fn normalize_symbol(raw: &str) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let digits: String = compact.chars().filter(|c| c.is_ascii_digit()).collect();
+    if is_hk_code(&digits)
+        && (compact == digits
+            || compact.strip_prefix("hk") == Some(&digits)
+            || compact.strip_suffix("hk") == Some(&digits))
+    {
+        return format!("hk{digits}");
+    }
     if digits.len() != 6 {
         return compact;
     }
@@ -39,12 +56,16 @@ pub fn is_fund_or_etf(raw: &str) -> bool {
     FUND_PREFIXES.iter().any(|p| digits.starts_with(p))
 }
 
-pub fn format_price(price: f64, code: &str) -> String {
-    if is_fund_or_etf(code) {
-        format!("{price:.3}")
+pub fn price_decimals(code: &str) -> usize {
+    if is_hk_code(code.strip_prefix("hk").unwrap_or(code)) || is_fund_or_etf(code) {
+        3
     } else {
-        format!("{price:.2}")
+        2
     }
+}
+
+pub fn format_price(price: f64, code: &str) -> String {
+    format!("{price:.*}", price_decimals(code))
 }
 
 /// Zero-dependency extractor for 6-digit A-share & ETF codes in free text.

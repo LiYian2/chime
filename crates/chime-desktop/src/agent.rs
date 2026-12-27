@@ -48,7 +48,8 @@ fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
 }
 
 /// A duplicated field can silently change which record a delete addresses.
-/// All supported parameters are a single map of scalars or flat arrays.
+/// The batch operation also accepts an array of rule objects. Decode each
+/// with the same field checks before serde_json::Value can collapse keys.
 struct Params(Value);
 impl<'de> Deserialize<'de> for Params {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -63,7 +64,13 @@ impl<'de> Deserialize<'de> for Params {
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
                 let mut fields = serde_json::Map::new();
-                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = if key == "rules" {
+                        let rules = map.next_value::<Vec<Params>>()?;
+                        Value::Array(rules.into_iter().map(|row| row.0).collect())
+                    } else {
+                        map.next_value::<Value>()?
+                    };
                     if fields.insert(key, value).is_some() {
                         return Err(serde::de::Error::custom("参数名称不可重复"));
                     }
@@ -90,6 +97,8 @@ pub struct Request {
     pub actor: Option<String>,
     pub request_id: Option<String>,
     pub if_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +147,9 @@ impl Request {
         }
         if !*write && (self.request_id.is_some() || self.if_version.is_some()) {
             return Err(Error::invalid("仅写操作支持 request_id 和 if_version"));
+        }
+        if self.deadline_ms.is_some() && self.action != "price.add_many" {
+            return Err(Error::invalid("仅批量新增价位支持 deadline_ms"));
         }
         Ok(*write)
     }
@@ -246,6 +258,11 @@ pub fn execute(desk: &mut Desk, req: Request, now: i64) -> Result<Value, Error> 
             }
             return Ok(success(previous.result.clone(), book.version(), id, true));
         }
+    }
+    // The caller may already have timed out while the GUI was busy. This
+    // check belongs at execution, after a read-only retry of a saved receipt.
+    if req.deadline_ms.is_some_and(|end| now >= end) {
+        return Err(Error::new("deadline_elapsed", "新增确认已超时，请重新核对"));
     }
     if req.if_version.is_some_and(|v| v != book.version()) {
         return Err(Error::new(

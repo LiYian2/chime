@@ -1,7 +1,7 @@
-//! China exchange sessions and quote freshness. See docs/CALENDAR.md for sources.
+//! Mainland and Hong Kong exchange sessions. See docs/CALENDAR.md for sources.
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::Deserialize;
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, sync::LazyLock};
 
 // Shift the instant before extracting date/time. Never rely on the host's TZ.
 pub(crate) fn shanghai(ms: i64) -> Option<NaiveDateTime> {
@@ -22,6 +22,13 @@ pub fn trading_date(ms: i64) -> i32 {
 pub struct Calendar {
     years: BTreeSet<i32>,
     closed: BTreeSet<NaiveDate>,
+    venue: Venue,
+}
+
+#[derive(Clone, Debug)]
+enum Venue {
+    Mainland,
+    HongKong { half_days: BTreeSet<NaiveDate> },
 }
 
 #[derive(Deserialize)]
@@ -32,14 +39,49 @@ struct Update {
     closed: Vec<String>,
 }
 
-impl Default for Calendar {
-    fn default() -> Self {
+// HKEX circulars CT/075/25 and CT/077/26. Keep the bundled HK calendar
+// independent of local mainland extensions and out of mainland-only polling.
+static HONG_KONG: LazyLock<Calendar> = LazyLock::new(|| {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HkCalendar {
+        complete_years: Vec<i32>,
+        closed: Vec<String>,
+        half_days: Vec<String>,
+    }
+    let hk: HkCalendar = serde_json::from_str(include_str!("exchange-hk-calendar.json"))
+        .expect("bundled Hong Kong exchange calendar");
+    let mut cal = Calendar::empty()
+        .with_dates(Update {
+            complete_years: hk.complete_years,
+            closed: hk.closed,
+        })
+        .expect("Hong Kong exchange closures");
+    let mut half_days = BTreeSet::new();
+    for raw in hk.half_days {
+        let day = raw.parse::<NaiveDate>().expect("Hong Kong half day");
+        assert!(raw == day.to_string() && cal.trading_day(day));
+        half_days.insert(day);
+    }
+    cal.venue = Venue::HongKong { half_days };
+    cal
+});
+
+impl Calendar {
+    fn empty() -> Self {
         Self {
             years: BTreeSet::new(),
             closed: BTreeSet::new(),
+            venue: Venue::Mainland,
         }
-        .extend(include_str!("exchange-calendar.json"))
-        .expect("bundled exchange calendar")
+    }
+}
+
+impl Default for Calendar {
+    fn default() -> Self {
+        Self::empty()
+            .extend(include_str!("exchange-calendar.json"))
+            .expect("bundled exchange calendar")
     }
 }
 
@@ -52,10 +94,44 @@ enum Phase {
     Morning,
     Afternoon,
     ClosingAuction,
+    HongKongAuction,
     Final,
 }
 
 impl Calendar {
+    pub fn for_symbol(&self, symbol: &str) -> &Calendar {
+        if symbol.starts_with("hk") {
+            &HONG_KONG
+        } else {
+            self
+        }
+    }
+
+    fn held<'a>(&self, symbols: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = &Self> {
+        let mut venues = [None, None];
+        for symbol in symbols {
+            venues[usize::from(symbol.starts_with("hk"))] = Some(self.for_symbol(symbol));
+            if venues[0].is_some() && venues[1].is_some() {
+                break;
+            }
+        }
+        venues.into_iter().flatten()
+    }
+
+    pub fn any_open<'a>(&self, symbols: impl IntoIterator<Item = &'a str>, now: i64) -> bool {
+        self.held(symbols).any(|cal| cal.open(now))
+    }
+
+    pub fn next_open_for<'a>(
+        &self,
+        symbols: impl IntoIterator<Item = &'a str>,
+        now: i64,
+    ) -> Option<i64> {
+        self.held(symbols)
+            .filter_map(|cal| cal.next_open_ms(now))
+            .min()
+    }
+
     /// Only absence selects defaults. Do not silently ignore a broken update.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
@@ -65,9 +141,13 @@ impl Calendar {
         }
     }
 
-    fn extend(mut self, text: &str) -> Result<Self, String> {
+    fn extend(self, text: &str) -> Result<Self, String> {
         let update: Update =
             serde_json::from_str(text).map_err(|e| format!("交易日历格式错误，{e}"))?;
+        self.with_dates(update)
+    }
+
+    fn with_dates(mut self, update: Update) -> Result<Self, String> {
         self.years.extend(&update.complete_years);
         for raw in update.closed {
             let day = raw
@@ -125,6 +205,55 @@ impl Calendar {
         matches!(self.phase(ms), Phase::Final)
     }
 
+    /// A display-only observation from the most recently ended session.
+    /// Never extend the live window used by alerts.
+    pub(crate) fn recent_close(&self, now: i64, tick: i64) -> bool {
+        use crate::calendar::{DAY, HOUR, MINUTE};
+        let (Some(local), Some(at)) = (shanghai(now), shanghai(tick)) else {
+            return false;
+        };
+        if tick > now || !self.trading_day(at.date()) {
+            return false;
+        }
+        let time = (tick + 8 * HOUR).rem_euclid(DAY);
+        let before_open = (local.hour(), local.minute()) < (9, 30);
+        let expected = match self.phase(now) {
+            Phase::Lunch => {
+                let close = match self.venue {
+                    Venue::Mainland => 11 * HOUR + 30 * MINUTE,
+                    Venue::HongKong { .. } => 12 * HOUR,
+                };
+                // Allow one feed freshness interval on either side of lunch.
+                return at.date() == local.date() && (time - close).abs() <= 90_000;
+            }
+            Phase::Closed if before_open || !self.trading_day(local.date()) => {
+                self.previous_day(local.date())
+            }
+            Phase::Closed | Phase::HongKongAuction => Some(local.date()),
+            _ => return false,
+        };
+        if expected != Some(at.date()) {
+            return false;
+        }
+        match &self.venue {
+            // Mainland feeds can stamp their post-close publication as late
+            // as 16:15. Allow up to two hours for display, never for alerts.
+            Venue::Mainland => (15 * HOUR..=17 * HOUR).contains(&time),
+            Venue::HongKong { half_days } => {
+                // One feed may stop at the end of continuous trading, another
+                // may publish the random match 8–10 minutes later. Exclude
+                // indicative prices in between, including on half days.
+                let close = if half_days.contains(&at.date()) {
+                    12 * HOUR
+                } else {
+                    16 * HOUR
+                };
+                let offset = time - close;
+                (-90_000..=0).contains(&offset) || (8 * MINUTE..11 * MINUTE).contains(&offset)
+            }
+        }
+    }
+
     fn phase(&self, ms: i64) -> Phase {
         let Some(t) = shanghai(ms) else {
             return Phase::Invalid;
@@ -134,6 +263,20 @@ impl Calendar {
         }
         if !self.trading_day(t.date()) {
             return Phase::Closed;
+        }
+        if let Venue::HongKong { half_days } = &self.venue {
+            // Ordinary shares only. No extended morning trading. The snapshot
+            // fields do not distinguish indicative prices from the random
+            // auction's actual match, so stop eligibility at its start.
+            let half = half_days.contains(&t.date());
+            return match (t.hour(), t.minute()) {
+                (9, 30..=59) | (10..=11, _) => Phase::Morning,
+                (12, 0..=9) if half => Phase::HongKongAuction,
+                (12, _) if !half => Phase::Lunch,
+                (13..=15, _) if !half => Phase::Afternoon,
+                (16, 0..=9) if !half => Phase::HongKongAuction,
+                _ => Phase::Closed,
+            };
         }
         match (t.hour(), t.minute(), t.second()) {
             (9, 30..=59, _) | (10, _, _) | (11, 0..=29, _) | (11, 30, 0) => Phase::Morning,
@@ -199,6 +342,8 @@ impl Calendar {
     pub fn last_valid_ms(&self, quote_ms: i64) -> i64 {
         use crate::calendar::{DAY, HOUR, MINUTE};
         let end = match self.phase(quote_ms) {
+            Phase::Morning if matches!(self.venue, Venue::HongKong { .. }) => 12 * HOUR,
+            Phase::Afternoon if matches!(self.venue, Venue::HongKong { .. }) => 16 * HOUR,
             Phase::Morning => 11 * HOUR + 30 * MINUTE + 1000,
             Phase::Afternoon => 15 * HOUR,
             Phase::Final => 15 * HOUR + 45_000,
@@ -215,7 +360,7 @@ impl Calendar {
             Phase::Closed => "休市",
             Phase::Lunch => "午间休市",
             Phase::Morning | Phase::Afternoon => "交易中",
-            Phase::ClosingAuction => "收盘集合竞价",
+            Phase::ClosingAuction | Phase::HongKongAuction => "收盘集合竞价",
             Phase::Final => "核对收盘价",
         }
     }
@@ -224,6 +369,119 @@ impl Calendar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mainland_override_cannot_replace_or_extend_hong_kong_calendar() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("exchange-calendar.json");
+        std::fs::write(
+            &path,
+            r#"{"closed":["2026-12-28","2028-01-03"],"complete_years":[2028]}"#,
+        )
+        .unwrap();
+        let c = Calendar::load(&path).unwrap();
+        let hk = c.for_symbol("hk00700");
+        assert!(!c.open(clock("15:00:00")));
+        assert!(hk.open(clock("15:00:00")));
+        assert!(c.open(ms("2028-01-04T11:09:00")));
+        assert_eq!(hk.status(ms("2028-01-04T11:09:00")), "缺少交易日历");
+        for bad in [
+            r#"{"closed":[],"half_days":null}"#,
+            r#"{"closed":[],"half_days":["2026-12-28"]}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Calendar::load(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_watch_next_open_uses_only_held_exchanges_and_their_independent_holidays() {
+        let cal = Calendar::default();
+        let mainland = "sz000001";
+        let hk = "hk00001";
+        let both = [mainland, hk];
+        let holiday = ms("2026-10-02T10:00:00");
+        assert!(cal.any_open(both, holiday));
+        assert!(!cal.any_open([mainland], holiday));
+        let day = ms("2026-12-25T10:00:00");
+        assert!(cal.any_open(both, day));
+        assert!(!cal.any_open([hk], day));
+        let eve = ms("2026-12-24T16:15:00");
+        assert_eq!(
+            cal.next_open_for(both, eve),
+            Some(ms("2026-12-25T09:30:00"))
+        );
+        assert_eq!(
+            cal.next_open_for([hk], eve),
+            Some(ms("2026-12-28T09:30:00"))
+        );
+        assert_eq!(cal.next_open_for([], eve), None);
+        assert!(!cal.any_open(both, ms("2027-10-08T15:45:00")));
+        assert!(cal.any_open(both, ms("2027-09-15T15:45:00")));
+        assert!(!cal.any_open(both, ms("2028-05-11T10:23:00")));
+    }
+
+    #[test]
+    fn hong_kong_grace_ends_at_noon_and_four_and_rejects_stale_quotes() {
+        let calendars = Calendar::default();
+        let hk = calendars.for_symbol("hk00001");
+        for cutoff in [clock("12:00:00"), clock("16:00:00")] {
+            assert_eq!(hk.last_valid_ms(cutoff - 10_000), cutoff - 1);
+            assert!(hk.fresh(cutoff - 1, cutoff - 10_000));
+            assert!(!hk.fresh(cutoff, cutoff - 10_000));
+            assert!(!hk.fresh(cutoff - 1, cutoff));
+            assert!(!hk.fresh(cutoff - 1, cutoff - 900_000));
+        }
+        let tick = clock("15:20:00");
+        assert_eq!(hk.last_valid_ms(tick), tick + 90_000);
+        assert!(!hk.fresh(tick, tick + 5001));
+        assert!(hk.fresh(tick + 90_000, tick));
+        assert!(!hk.fresh(tick + 90_001, tick));
+    }
+
+    #[test]
+    fn hong_kong_half_days_never_reopen_in_the_afternoon_or_trigger_on_auction_prices() {
+        let calendars = Calendar::default();
+        let hk = calendars.for_symbol("hk00700");
+        for day in [
+            "2026-02-16",
+            "2026-12-24",
+            "2026-12-31",
+            "2027-02-05",
+            "2027-12-24",
+            "2027-12-31",
+        ] {
+            let noon = ms(&format!("{day}T12:00:00"));
+            assert!(hk.open(noon - 1));
+            assert_eq!(hk.status(noon), "收盘集合竞价");
+            assert_eq!(hk.status(noon + 10 * 60_000), "休市");
+            assert!(!hk.fresh(noon, noon - 1));
+            assert!(!hk.fresh(noon, noon));
+            assert!(!hk.open(noon + 3_600_000));
+        }
+        assert_eq!(
+            hk.next_open_ms(ms("2027-02-05T12:00:00")),
+            Some(ms("2027-02-10T09:30:00"))
+        );
+        assert_eq!(hk.next_open_ms(ms("2027-12-31T12:00:00")), None);
+        let close = clock("16:00:00");
+        assert!(!hk.fresh(close, close));
+        assert!(!hk.fresh(close, close - 1));
+        assert_eq!(hk.status(close), "收盘集合竞价");
+        assert_eq!(hk.status(close + 10 * 60_000), "休市");
+    }
+
+    #[test]
+    fn quote_freshness_observes_the_requested_market_at_lunch_and_after_three() {
+        let calendars = Calendar::default();
+        let hk = calendars.for_symbol("hk00700");
+        let mainland = calendars.for_symbol("sh600000");
+        for clock in ["2026-12-28T11:40:00", "2026-12-28T15:30:00"] {
+            let now = ms(clock);
+            assert!(hk.fresh(now, now - 10_000));
+            assert!(!mainland.fresh(now, now - 10_000));
+        }
+    }
 
     fn ms(s: &str) -> i64 {
         DateTime::parse_from_rfc3339(&format!("{s}+08:00"))

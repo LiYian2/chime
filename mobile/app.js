@@ -544,9 +544,11 @@ function priceCard(rule) {
   const status = !rule.is_enabled ? '已暂停' : expired(rule) ? '已过期' :
     active ? '待确认' : rule.acknowledged_at_ms != null ? '已确认' : '已启用';
   const card = element('article', null, active ? 'hot' : '');
-  card.append(heading(rule.name || rule.code, rule.market_symbol.toUpperCase(), status));
+  const hk = rule.market_symbol.startsWith('hk');
+  const symbol = rule.market_symbol.toUpperCase() + (hk ? ' · HKD' : '');
+  card.append(heading(rule.name || rule.code, symbol, status));
   const quote = element('dl', null, 'quote');
-  const digits = /^(50|51|52|53|55|56|57|58|15|16|18)/.test(rule.code) ? 3 : 2;
+  const digits = hk || /^(50|51|52|53|55|56|57|58|15|16|18)/.test(rule.code) ? 3 : 2;
   const amount = number => number == null ? '—' : number.toLocaleString('zh-CN', {
     minimumFractionDigits: digits, maximumFractionDigits: 8
   });
@@ -558,7 +560,9 @@ function priceCard(rule) {
   }
   value(rule.direction === 'buy_below' ? '向下目标' : '向上目标', rule.target_price,
     '接近范围 ' + rule.buffer_percent + '%');
-  value('上次报价', rule.last_price, rule.last_quote_at_ms != null ? stamp(rule.last_quote_at_ms, true) : '暂无报价时间');
+  const quoteState = cache.prices.monitor?.quote_states?.[rule.market_symbol];
+  const label = {closed: '休市报价', delayed: '延迟报价', stale: '过期报价'}[quoteState] || '上次报价';
+  value(label, rule.last_price, rule.last_quote_at_ms != null ? stamp(rule.last_quote_at_ms, true) : '暂无报价时间');
   card.append(quote);
   if (cache.prices.monitor?.missing?.includes(rule.market_symbol)) {
     card.append(element('p', '本轮未取得有效报价', 'small muted'));

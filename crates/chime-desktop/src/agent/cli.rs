@@ -73,6 +73,7 @@ fn decode(args: &[OsString], reader: impl Read, actor: Option<String>) -> Result
                 actor: who,
                 request_id: key,
                 if_version: version,
+                deadline_ms: None,
             }
         }
         _ => return Err(usage()),
@@ -137,6 +138,16 @@ mod tests {
             Command::Help => Err(usage()),
             Command::Execute(req, _) => Ok(req),
         }
+    }
+    #[test]
+    fn batch_price_fields_must_be_unambiguous_in_both_input_modes() {
+        let batch = r#"{"rules":[{"code":"00700","target_price":430,"target_price":340}]}"#;
+        assert!(parse(&["price.add_many", batch, "--actor", "test"], "").is_err());
+        assert!(parse(
+            &["-"],
+            &format!(r#"{{"action":"price.add_many","params":{batch},"actor":"test"}}"#)
+        )
+        .is_err());
     }
     #[test]
     fn duplicate_parameters_cannot_choose_a_different_deletion_target() {

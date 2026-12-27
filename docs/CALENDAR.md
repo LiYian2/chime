@@ -2,6 +2,8 @@
 
 两台电脑都按北京时间（UTC+8）判断交易日。更改电脑时区不会改变盯盘时段或每日提醒的日期。电脑时钟需要准确。
 
+## 沪深北
+
 | 北京时间 | Chime 的处理 |
 | --- | --- |
 | 周末、公告休市日、缺少日历的年份 | 暂停自动查询和触发。周末调休上班也休市 |
@@ -17,7 +19,17 @@ Chime 要求报价时间与当前时段匹配。延迟超过 90 秒或领先本�
 
 时段依据见[上交所交易规则第 2.4 节](https://www.sse.com.cn/lawandrules/sselawsrules2025/trade/universal/c/c_20260424_10816492.shtml)、[深交所交易规则第 2.3 节](https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf#page=7)和[北交所交易规则第 2.3 节](https://www.bse.cn/jygl_list/200028217.html)。
 
-## 更新休市日期
+## 港股
+
+Chime 按香港本地时间（UTC+8）单独判断港股时段。普通港币柜台的连续交易取 09:30 至 12:00 前、13:00 至 16:00 前。半日市只取上午。开市前、午休和收市竞价均不新触发。行情源可能显示参考价，收市竞价期间不会把它当作连续交易成交。香港和内地的节假日、午休及收盘时间都独立判断。
+
+内置的[港股日历](../crates/chime-desktop/src/exchange-hk-calendar.json)采用港交所的[交易时间](https://www.hkex.com.hk/Services/Trading-hours-and-Severe-Weather-Arrangements/Trading-Hours/Securities-Market?sc_lang=en)、[2026 年假期和半日市](https://www.hkex.com.hk/-/media/HKEX-Market/Services/Circulars-and-Notices/Participant-and-Members-Circulars/SEHK/2025/cc_SEHK_CT_075_2025.pdf)及[2027 年假期和半日市](https://www.hkex.com.hk/-/media/HKEX-Market/Services/Circulars-and-Notices/Participant-and-Members-Circulars/SEHK/2026/cc_SEHK_CT_077_2026.pdf)。编译新版本时同步维护 `complete_years`、`closed` 和 `half_days`。下文的内地日历文件对港股无效。
+
+## 休市展示
+
+行情服务可能在收市后更新它的报价时间。Chime 只在最近结束的交易时段寻找参考值。午休取上午结束前后 90 秒。内地收盘后取最近交易日 15:00 至 17:00 发布的报价。香港取连续交易最后 90 秒至截止时刻，或同日收市后的第 8 至第 10 分钟内的报价，半日市从 12:00 算起。仍按来源显示原始时间。超出范围标过期。以上是 Chime 的展示规则，不延长盘中可触发的时间，也不将延后发布的数值写成收盘参考价。
+
+## 更新内地休市日期
 
 [内置日历](../crates/chime-desktop/src/exchange-calendar.json)只列出工作日休市日期。周六和周日自动排除。
 

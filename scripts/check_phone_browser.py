@@ -48,6 +48,17 @@ def demo(base, folder):
                 "stock_alerts": [
                     prototype,
                     dict(prototype, id="expired", expires_at_ms=now - 1000),
+                    dict(
+                        prototype,
+                        id="hong-kong",
+                        code="00386",
+                        market_symbol="hk00386",
+                        name="演示港股",
+                        target_price=4.64,
+                        last_price=4.645,
+                        triggered_at_ms=None,
+                        signal=None,
+                    ),
                 ],
             }
         )
@@ -126,8 +137,13 @@ def exercise(browser, binary, root, width, capture):
         page.locator("#close").click()
         page.locator("[data-page=prices]").click()
         expect(page.locator("#items")).to_contain_text("3.980")
-        expect(page.locator("#items")).to_contain_text("疑似除权/异常波动，请核对目标价")
+        expect(page.locator("#items")).to_contain_text(
+            "疑似除权/异常波动，请核对目标价"
+        )
         expect(page.locator("#items")).to_contain_text("4.020")
+        expect(page.locator("#items")).to_contain_text("HK00386 · HKD")
+        expect(page.locator("#items")).to_contain_text("4.640")
+        expect(page.locator("#items")).to_contain_text("4.645")
         expect(page.locator("#items")).to_contain_text("桌面应用未运行")
         expect(page.locator("#items")).to_contain_text("已过期")
         expect(button("知道了")).to_have_count(1)
@@ -191,9 +207,17 @@ def check_opening(page, token):
         reply = route.fetch().json()
         # Server time is intentionally unrelated to the phone's local clock.
         reply["monitor"] = (
-            {"state": "closed", "market": "午间休市", "server_ms": 5000, "next_open_ms": 65000}
+            {
+                "state": "closed",
+                "market": "午间休市",
+                "server_ms": 5000,
+                "next_open_ms": 65000,
+            }
             if not replies
-            else {"state": "active"}
+            else {
+                "state": "active",
+                "quote_states": {"hk00386": "delayed", "sh510300": "closed"},
+            }
         )
         replies.append(reply["monitor"]["state"])
         route.fulfill(json=reply)
@@ -208,6 +232,8 @@ def check_opening(page, token):
     assert replies == ["closed"]
     page.clock.fast_forward(17000)
     expect(page.locator("#items")).to_contain_text("桌面盯盘中", timeout=2500)
+    expect(page.locator("#items")).to_contain_text("延迟报价")
+    expect(page.locator("#items")).to_contain_text("休市报价")
     with page.expect_response(lambda r: r.url.endswith("/api"), timeout=2500):
         page.clock.fast_forward(16000)
     page.locator("[data-page=tasks]").click()

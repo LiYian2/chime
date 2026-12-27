@@ -209,7 +209,10 @@ impl Chime {
             ui.alert(format!("请按交易所公告补齐 {year} 年休市表。在工作区更新 exchange-calendar.json 后重启 Chime。")).warning();
         }
         let line = if !r.trading_day {
-            self.market.status(now)
+            self.market
+                .session
+                .as_ref()
+                .map_or("日历异常", |c| c.status(now))
         } else {
             match slot {
                 Slot::Morning => "盘前参考",
@@ -217,7 +220,9 @@ impl Chime {
                 Slot::Close => "截至当前的记录",
             }
         };
-        ui.text(format!("{}  ·  {line}", r.day)).muted().text_sm();
+        ui.text(format!("{}  ·  内地市场  ·  {line}", r.day))
+            .muted()
+            .text_sm();
         if slot == Slot::Close {
             group(ui, "今日触及", &r.touched, "尚未记录到价");
             group(
