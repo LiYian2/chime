@@ -1,6 +1,6 @@
 # Chime · 桌宠、进度记录与轻提醒
 
-产品方向与阶段记录。第一阶段完成本机工作区，第二阶段加入 macOS 与 Ubuntu 双向同步和有修改记录的 Agent CLI。第三阶段已接入独立盯盘和手机网页。下文的一天使用场景包含后续规划。
+产品方向与阶段记录。第一阶段完成本机工作区，第二阶段加入 macOS 与 Ubuntu 双向同步和有修改记录的 Agent CLI。第三阶段已接入独立盯盘和手机网页。当前预览版进一步加入动态桌宠、Verre、本机工具与每日微简报。
 
 **忙的时候，只告诉我什么事在等我。停下来的时候，帮我记住下次从哪里开始。** 平时只露出桌宠和待处理数量。点一下看需要回应的事、上次停下的位置和下一次提醒。拖入文件时直接展开暂存架。历史、统计和规则编辑放在完整面板里。
 
@@ -18,16 +18,16 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 | 场景 | Swift 版 Marionette 参考 | 当前 Chime |
 | --- | --- | --- |
 | 桌宠、主面板 | 单击开关面板、菜单栏入口、动画、拖放 | [点桌宠打开面板](../crates/chime-desktop/src/main.rs)，支持拖动、穿透和[菜单栏或托盘](../crates/chime-desktop/src/platform.rs)，可以[切换与暂停本机角色](PETS.md) |
-| 待办、提醒 | 步骤备注、模板、提醒时间、截止时间、延后 | [任务与逐日历史](../crates/chime-core/src/tasks.rs)、[单次提醒与 HPC](../crates/chime-core/src/reminders.rs)、[本机自动保存](../crates/chime-core/src/local.rs) |
+| 待办、提醒 | 步骤备注、模板、提醒时间、截止时间、延后 | [一行速记](USAGE.md#一行速记)、[本机书签](BOOKMARKS.md)、[任务与逐日历史](../crates/chime-core/src/tasks.rs)、[单次提醒与 HPC](../crates/chime-core/src/reminders.rs)、[本机自动保存](../crates/chime-core/src/local.rs) |
 | Verre | 只读查询最近 50 条非归档、非内部线程，按状态变化提示 | [本机状态](VERRE.md)汇总根会话和完成事件。待处理、待回答、失败才提示，断线显示未知 |
-| 盯盘 | 有行情主备源、交易时段、接近与到价判断、通知、可选待办 | [双源行情](../crates/chime-desktop/src/quotes.rs)、[交易日历](CALENDAR.md)、[多档判断](../crates/chime-core/src/price_watch.rs)、[双机提醒与接手](MARKET.md) |
-| 手机 | 桌面应用 | [浏览器端](MOBILE.md)可看今日、加待办、补进度、改提醒、看价位和确认 |
+| 盯盘 | 有行情主备源、交易时段、接近与到价判断、通知、可选待办 | [双源行情](../crates/chime-desktop/src/quotes.rs)、[交易日历](CALENDAR.md)、[多档判断](../crates/chime-core/src/price_watch.rs)、[双机提醒、异常提示与微简报](MARKET.md) |
+| 手机 | 桌面应用 | [浏览器端](MOBILE.md)可看今日、加待办、补进度、改提醒、看价位和确认。可选 [ntfy 离屏摘要](PUSH.md) |
 | 暂存、剪贴板 | 多次收集、逐项拖出、文本历史、打码预览与复制原文 | [本机工具](TOOLS.md)支持跨目录暂存、批量交付、内存中的打码历史与复制原文 |
 | 跨设备 | 本机文件 | [通过 SSH 直连或独立中转](SYNC.md)交换待办、步骤、问答、提醒、模板和价位规则。支持离线合并和[修改历史](CLI.md) |
 
 旧版关键代码在同级项目 `MarionetteDeskPet/Sources/Marionette/` 下的 `AppState.swift`、`Pet/PetWindowController.swift`、`Services/VerreMonitorService.swift`、`Services/StockQuoteService.swift` 和 `Views/ShelfPanelView.swift`。Swift 版对照来自源码核查。Chime 已在 macOS 和 Ubuntu 上验证跨机离线重连、提醒接手、公开行情查询及桌面与 CLI 同时读写。手机交互已用浏览器的移动视口测试，仍需真机验证。
 
-## 建议先做好的四件事
+## 设计与使用场景
 
 ### 1. 同一份记录，既能回顾今天，也能接着昨天
 
@@ -40,9 +40,9 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 | 周二 09:05 | 在另一台机器打开 | 显示上次停点和下一步，保留前一天原记录 |
 | 周二 10:30 | 补记答案 | 关联原问题并标为解决，周一和周二都能回看 |
 
-只存最后一条备注会丢掉中间过程。建议每条进度拥有独立 ID，关联任务和可选步骤，记录发生时间、当时所在时区与来源设备。两台设备离线补记的两句话都要保留。新记录先在本机保存，后台再同步。
+每条进度拥有独立 ID，关联任务和可选步骤，记录发生时间、当时所在时区与来源设备。两台设备离线补记的两句话都要保留。新记录先在本机保存，后台再同步。
 
-使用时长单独选择开启。优先展示每天的首末活跃时间、常用应用时长和一周作息，剔除锁屏和离席。缺权限时显示「未采集」。默认只统计本机，不存窗口标题、键入内容、截图或网站地址。若希望合看两台电脑，只共享粗粒度的活跃时间段，重叠时间计一次。回顾成果仍以具体进展为准。
+**后续计划**　使用时长采集需单独开启。优先展示每天的首末活跃时间、常用应用时长和一周作息，剔除锁屏和离席。缺权限时显示「未采集」。默认只统计本机，不存窗口标题、键入内容、截图或网站地址。若希望合看两台电脑，只共享粗粒度的活跃时间段，重叠时间计一次。回顾成果仍以具体进展为准。
 
 ### 2. 提醒有独立的时间和结果
 
@@ -79,7 +79,7 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 - **Verre**　摘要可显示「运行 2 · 新完成 3 · 待处理 2」。展开后按 Agent 汇总待处理、待回答、未查阅失败和运行数量。操作交给 Verre。按根会话统计当前状态，完成数指上次查看后实际收到的正常结束轮次。连接断开要标明，避免误报全部完成。
 - **文件中转**　从三个目录分别收集文件，一次拖出所选或全部，取消后保留。按引用去重，区分同名文件，原件移动时提示重新定位，清空只移除引用。[Cadence 的 Shelf](https://github.com/Yudegushi/Cadence/blob/581e5c4b8da2a5d1662cb2f93179651260d58174/README.md#L28-L44)可参考，跨目录整批拖到聊天窗口是 Chime 要额外验证的场景。
 - **剪贴板**　列表和搜索结果显示打码文字，明确点击才复制原文。尊重系统隐藏标记，默认跳过密码管理器。有风险的条目可仅在本机内存短时保留，过期清除。先做敏感判断，再识别证券代码，避免把六位验证码弹到桌面。不要将旧版含原文的完整本机备份直接用于同步。
-- **音乐**　有媒体在播放时再显示上一首、播放或暂停、下一首。借鉴 [Cadence 的悬停展开](https://github.com/Yudegushi/Cadence/blob/581e5c4b8da2a5d1662cb2f93179651260d58174/README.md#L19-L26)。该项目文档展示的是音频可视化和音量反馈，播放控制作为 Chime 的独立需求处理。
+- **音乐（规划）**　有媒体在播放时再显示上一首、播放或暂停、下一首。借鉴 [Cadence 的悬停展开](https://github.com/Yudegushi/Cadence/blob/581e5c4b8da2a5d1662cb2f93179651260d58174/README.md#L19-L26)。该项目文档展示的是音频可视化和音量反馈，播放控制作为 Chime 的独立需求处理。
 
 [本机状态接入](VERRE.md)支持 Verre 0.8.7 和 0.8.8。[该版本的协议](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L113-L126)已有 `thread.completed` 事件，适合统计实际完成的轮次。用户授权后用 [`threads.active`](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L50-L52) 取当前摘要，再监听变化。仅凭 [`ThreadSummary`](https://github.com/EveningStudy/verre/blob/v0.8.7/apps/web/src/api/bindings/ThreadSummary.ts) 不能区分全部审批和提问。能获得必要的[请求类型](https://github.com/EveningStudy/verre/blob/v0.8.7/apps/web/src/api/bindings/RequestBody.ts)时再细分，否则统一显示「待处理」。不主动加载对话正文，也不替用户做审批。
 
@@ -88,15 +88,16 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 1. **第一阶段已实现，记录可靠，入口随时可用。** 本机自动保存、唯一设备 ID、示例与真实数据隔离。关闭面板后仍能从桌宠或菜单重新打开。完成读论文的两天流程和一个 HPC 模板。
 2. **第二阶段已实现，两台电脑接力。** macOS 和 Ubuntu 通过每台设备独立的变更记录同步待办、步骤、进度、模板、提醒、价位规则和确认。各端保留自己的桌宠和通知偏好。CLI 读写共用桌面逻辑，新增、修改和删除可追溯。剪贴板原文、文件路径、Verre 会话、本机使用明细和凭据不在同步范围。
 3. **第三阶段，独立盯盘和手机访问。** 两台电脑各自拉取报价，协调接近与到价提醒。手机 PWA 通过一台电脑查看今日、补进度、修改提醒和确认通知。macOS 和 Ubuntu 还可将待确认数量推到手机。原生移动应用仍需评估。
-4. **后续规划。** 用 Verre 真实会话验证计数。接入暂存架、剪贴板时分别验证跨应用拖放和隐私边界。使用统计、音乐和刘海样式可独立开启。角色动作不同步单独跟进。
+4. **当前预览版。** [动态角色](PETS.md)、[Verre 只读摘要](VERRE.md)、[暂存与剪贴板](TOOLS.md)、[任务书签](BOOKMARKS.md)和[速记](USAGE.md#一行速记)已接入。盯盘增加异常提示、微简报和跨年日历检查。
+5. **待验证与后续规划。** Verre 已用官方空白服务验证连接，事件统计使用受控数据。仍需观察真实长会话、手机锁屏送达和开盘时的双机体验。使用时长、音乐和刘海入口另行评估。
 
 ### 平台与开销
 
-保留 Rust + CPUI。桌宠与托盘打开同一面板，快捷键可后续增加。macOS 可选刘海入口。[CPUI 0.4.3 的桌面组件](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/desktop.md#L5-L34)已用于托盘和单实例唤回。GNOME 托盘和 Wayland 快捷键取决于桌面环境，Wayland 会忽略[置顶](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/crates/cpui/src/app.rs#L892-L907)和[自由定位](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/crates/cpui/src/window.rs#L352-L367)。[跨应用文件拖出](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/guide.md#L693-L696)在该版本只列出 macOS 和 Windows，Ubuntu 要验证原生方案，至少保留多选和打开所在位置。
+保留 Rust + CPUI。桌宠与托盘打开同一面板。全局快捷键可选，也能用 `--quick` 唤起速记。[CPUI 0.4.3 的桌面组件](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/desktop.md#L5-L34)已用于托盘和单实例唤回。GNOME 托盘和 Wayland 快捷键取决于桌面环境，Wayland 会忽略[置顶](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/crates/cpui/src/app.rs#L892-L907)和[自由定位](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/crates/cpui/src/window.rs#L352-L367)。[跨应用文件拖出](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/guide.md#L693-L696)在该版本只列出 macOS 和 Windows，Chime 在 Ubuntu X11 与 XWayland 窗口上另用 Xdnd 支持多选拖出。原生 Wayland 需使用文件复制或打开原目录。
 
 [cpui-notify](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/notifications.md#L170-L176) 已接入。macOS [发布流程](../.github/workflows/release.yml)使用[打包脚本](../scripts/package-macos.sh)生成带标识和本地签名的应用。默认关闭系统通知，使用应用自己的浮窗。
 
-[官方性能数字](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/performance.md#L3-L45)来自特定设备与窗口，不能直接推导 Chime 的整机功耗。用同一台机器上的发布构建分别测纯托盘、桌宠静置、持续动画、行情与 Verre 同时开启时的常驻内存、CPU、唤醒次数和面板打开延迟。窗口隐藏时停动画，非交易时段停止轮询，仅按需补查盘前参考，关闭的模块不保留轮询。手机暂不押注同一 UI 框架，[该版移动支持仍是实验性](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/README.md#L125-L133)。
+[官方性能数字](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/performance.md#L3-L45)来自特定设备与窗口，不能直接推导 Chime 的整机功耗。已在同一台 Mac 上[测量四种模式的内存、CPU 和唤醒次数](MEASUREMENTS.md)。面板打开延迟仍待单独测量。窗口隐藏时停动画，非交易时段停止轮询，仅按需补查盘前参考，关闭的模块不保留轮询。手机暂不押注同一 UI 框架，[该版移动支持仍是实验性](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/README.md#L125-L133)。
 
 ### 回归场景
 
