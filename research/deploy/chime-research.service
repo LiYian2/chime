@@ -1,0 +1,27 @@
+[Unit]
+Description=Chime read-only research library
+StartLimitIntervalSec=0
+ConditionPathExists=%h/.config/chime-research/server.env
+ConditionPathExists=%h/.local/share/chime-research/store/catalog.sqlite3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/chime-research/current
+EnvironmentFile=%h/.config/chime-research/server.env
+ExecStart=%h/.local/share/chime-research/.venv/bin/python -BEs -m research serve --bind ${BIND_IP} --port ${BIND_PORT} --interface ${VPN_INTERFACE} --network ${READ_NETWORK} --cert ${TLS_DIR}/server.pem --key ${TLS_DIR}/server.key
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/chime-research/store
+ReadOnlyPaths=%h/.local/share/chime-research/store/catalog.sqlite3
+InaccessiblePaths=-%h/Documents -%h/.ssh -%h/.gnupg -%h/.local/share/chime
+RestrictAddressFamilies=AF_INET AF_UNIX
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+umask 077
+ulimit -c 0
+app="$HOME/.local/share/chime-research"
+# Preserve the author's working directory for relative --input / --root paths.
+exec "$app/.venv/bin/python" -BEs -c '
+import runpy
+import sys
+sys.path[0] = sys.argv.pop(1)
+runpy.run_module("research", run_name="__main__")
+' "$app/current" "$@"
