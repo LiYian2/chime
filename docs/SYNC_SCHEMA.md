@@ -1,37 +1,51 @@
-# Chime 跨设备同步 Schema 与架构说明
+# Chime 数据与同步协议
 
-## 1. 架构分工（桌面 + 分析机 + 移动端）
+日常使用见[双机配对](SYNC.md)。程序读写请使用 [JSON CLI](CLI.md)。不要让脚本直接覆盖工作区，或把工作区当作交换文件。
 
-```text
-                    ┌──────────────────────────────┐
-                    │   共享 SyncEnvelope (JSON)    │
-                    │  iCloud/Syncthing/WebDAV/API │
-                    └──────┬────────┬────────┬─────┘
-                           │        │        │
-            ┌──────────────┘        │        └──────────────┐
-            ▼                       ▼                       ▼
-  分析机 (Python/脚本)      桌面端 (Rust + CPUI)       移动端 (PWA + Bark/飞书)
-  写入 target_price、       桌宠 + Todo + A股/ETF     只看/勾选 Todo + 接收/确认
-  thesis、planned_qty       盯盘 + Shelf + Verre      目标价提醒（不需要桌宠）
-```
+## v2 双机增量同步
 
-> **为什么不为移动端强上 CPUI 或另开代码分支？**
-> - `CPUI` 目前移动端仍标注为 **Experimental**（Android/iOS 仅模拟器验证），日常主力体验尚不成熟。
-> - 更稳妥的方式是 **Monorepo 并列客户端 + 共享 Schema/API**（而不是维护会逐渐漂移的 git 分支）：
->   - **第一阶段**：移动端使用 **轻量 PWA 网页** + **Bark / 飞书 / Telegram 推送**，零证书、零商店审核，系统级横幅提醒最稳。
->   - **第二阶段**：如需原生体验，在 `clients/mobile/` 添加薄原生客户端，复用同一份 `SyncEnvelope` 接口。
+每个安装实例有一个固定 `device_id`。工作区保留当前的数据视图和不可变的修改序列。一次写入把业务结果、可选的重试回执和修改记录一起提交到临时文件，核对原文件没有被其他进程替换后再原子替换。同步关闭时也会保留历史。
 
-## 2. 冲突合并规则（离线多端安全）
+### 修改序列与回执
 
-- **主协议**：`LWW`（Last-Write-Wins）+ `tombstone` 软删除（`deleted: true`）。
-- 每个实体（`TodoRecord`、`TodoStepRecord`、`StockAlertRecord`）包含：
-  - `id`: 全局唯一字符串（推荐 UUID）
-  - `updated_at_ms`: Unix 毫秒时间戳
-  - `updated_by`: 设备标识（如 `"mac-desktop"`, `"analysis-node"`, `"phone-pwa"`）
-  - `deleted`: 软删除标记（同步删除而非直接丢记录，防止旧设备复活）
-- **合并优先级**：`(updated_at_ms, updated_by)` 更大者胜出；Todo 内部 `steps` 单独做逐条 LWW 合并，避免多端同时勾不同步骤互相覆盖。
+| 字段 | 含义 |
+| --- | --- |
+| `writer`、`seq` | 设备 ID 和该设备从 1 开始的连续序号 |
+| `id`、`prev` | 本次修改的 UUID 和该设备上一条修改的 UUID，首条的 `prev` 为空 |
+| `clock` | 已知逻辑时钟的最大值加一，独立于两台电脑的系统时间 |
+| `delta` | 受影响的 `tasks`、`alarms`、`prices`、`hpc`，可含 `audit` 和 `retry` |
+| `delta.audit` | 操作来源、操作者、时间、动作和变更。对修改只记录发生变化的字段，删除保留被删对象当时的内容 |
+| `delta.retry` | 使用请求编号的 CLI 写入保留原参数和回执。无实际改动时也能识别重试 |
 
-## 3. `SyncEnvelope` JSON 示例
+1. [同步端](../crates/chime-desktop/src/bridge.rs)先交换 `version`、`room`、`device` 和 `heads`，`heads` 是各写入者最近的序号与 UUID。首次请求的 `batch` 为空，随后仅交换缺失的修改。
+2. 收到变更后在副本上检查版本、序号、前驱与记录内容。相同序号有不同内容、错误前驱或缺失记录时拒绝覆盖。按 `(clock, writer)` 排序后重建视图，保留本机偏好和连接设置。实现见[修改日志](../crates/chime-desktop/src/replica.rs)。
+3. 本机成功提交后再向对端报告新进度。`confirmed` 表示对端给出的进度与中转一致。`online` 根据对端进程暂时持有的本地文件锁判断，连接和确认是两个维度。
+4. 直连时 Ubuntu 的 `--sync-stdio` 只更新中转文件。独立中转通过 [Python 脚本](../scripts/chime_relay.py)在 SQLite 事务内更新设备和修改序列。两种路径都使用 SSH 标准输入输出。握手为 `CHIME/2\n`，之后每帧由 1 字节状态、4 字节大端长度和 UTF-8 内容构成。成功帧为 JSON，失败帧为错误文本。单个数据帧上限 32 MiB。
+
+### 冲突与历史
+
+- [待办](../crates/chime-core/src/task_delta.rs)按字段合并，每个步骤独立处理。已删除的任务和步骤保留删除标记，旧版本无法隐式复活。进度和回答拥有独立 ID，按原本地日期回顾。
+- [提醒](../crates/chime-core/src/alarm_delta.rs)分别保留计划和每次触发。确认与延后冲突时确认优先，已释放或取消的资源不会因为旧计划重新触发。重放时发现关联任务已完成或删除，会自动取消仍活跃的计划。此类影响以 `automatic` 单独展示，原始操作者的变更内容保持原样。
+- [价位](../crates/chime-core/src/price_delta.rs)按每档的稳定 ID 合并。编辑说明与调整目标分别处理。目标变化清除沿用的旧触发和确认，过时确认不能消费新事件。HPC 默认模板作为整体同步。
+- 原始历史保留操作者当时看到的状态。断联后两端同时修改同一字段时，最后生效值按逻辑顺序确定。`prev` 仅用于识别历史分叉。拥有文件写权限的账户可以改动本机历史，不能把它当作不可篡改的审计凭证。
+
+### 验证入口
+
+默认测试包含[两端离线重连](../crates/chime-desktop/src/bridge/journey.rs)、[桌面交互](../crates/chime-desktop/src/interaction.rs)和[多进程 CLI](../crates/chime-desktop/tests/cli.rs)。`real_desktop_step` 单独在真实设备或独立中转上执行，需要显式指定隔离目录和测试组。运行前请阅读该测试源码，避免把测试数据写入实际工作区。
+
+## v1 显式文件交换
+
+1. 用 `CHIME_SYNC_PATH` 指向独立的 JSON 文件。在「设置」里点「交换共享文件」才会开始交换。
+2. 文件缺失时导出一份 v1 快照。文件存在时先读入并检查版本，合并后保存本机状态，再原子替换共享文件。读取或版本检查失败时保留原文件。
+3. 文件交换保留任务的标题、说明、截止时间、步骤等 v1 字段。由另一端完成或删除的待办会取消本机关联提醒。历史进展仍留在本机。
+
+共享文件没有分布式写锁，请避免同时写入。旧版 `remind_at_ms` 和 `snoozed_count` 字段仅随快照传递，不会加入本机调度。v1 只用于兼容单写者文件和手动导入，双向增量交换走上面的 v2 协议。
+
+### v1 的合并规则
+
+任务、步骤与价位记录各有稳定 `id`、毫秒时间戳 `updated_at_ms`、设备标识 `updated_by` 和软删除标志 `deleted`。任务与步骤优先保留删除标志，其余冲突按 `(updated_at_ms, updated_by)` 较大者取值，步骤按各自 ID 合并。价位导入会核对规则与确认，文件缺失的规则不会被推断为删除。使用[分析机示例](../examples/push_analysis_alert.py)时，为每一档指定稳定的 `--rule-id`。
+
+### `SyncEnvelope` JSON 示例
 
 ```json
 {
@@ -94,10 +108,3 @@
   ]
 }
 ```
-
-## 4. 传输层路线
-
-1. **零服务器**：`LocalFileSyncTransport` —— 将 `sync_state.json` 放入 iCloud Drive / Syncthing / Dropbox（原子写 `*.tmp -> rename`），通过 `CHIME_SYNC_PATH` 指定。
-2. **轻量 HTTP API**：任意后端（Rust `axum` / Cloudflare Worker + D1/R2 / 内网服务）暴露两个幂等接口即可：
-   - `GET /v1/sync` → 返回最新 `SyncEnvelope`
-   - `POST /v1/sync` → 运行 `merge_envelopes` 后返回合并结果

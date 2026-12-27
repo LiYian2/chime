@@ -4,73 +4,89 @@
 [![Release](https://github.com/LiYian2/chime/actions/workflows/release.yml/badge.svg)](https://github.com/LiYian2/chime/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Lightweight, local-first, cross-platform companion built with **Rust** and [**CPUI**](https://github.com/DEEIX-AI/cpui) (pure CPU rendering, no Electron/WebView overhead).
+Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com/DEEIX-AI/cpui). It keeps track of where you stopped, what you finished, and when to check back. The current interface is in Simplified Chinese. [中文使用指南](docs/USAGE.md) · [双机同步](docs/SYNC.md) · [Agent CLI](docs/CLI.md) · [产品规划](docs/PRODUCT.md)
 
-Chime combines:
-- **Todo & step-by-step progress tracking** with deterministic multi-device sync.
-- **A-share & ETF target-price alerts** (3-decimal precision for ETF/LOF/REIT funds) that sync from a separate research/analysis machine.
-- **Optional floating desktop pet overlay** (transparent, always-on-top, draggable, click-through lock) compatible with user-provided [Petdex](https://petdex.dev) / Codex sprite packs (`pet.json` + `spritesheet.webp`).
-- **Mobile-friendly sync architecture** — desktop keeps the pet overlay and local tooling; mobile only needs synced todos and target-price alerts via PWA + Bark/Webhook notifications.
+## Using Chime
 
-> **Asset & IP notice:** Chime does **not** bundle any copyrighted game character artwork. Load your own legally obtained PNG or Petdex-compatible sprite packs locally via `CHIME_PET_PNG`, `~/.petdex/pets`, or `~/.codex/pets`.
+- **Resume a task.** Write a title, add steps and an optional deadline. Save a reading position, a question, a next action or a note. A later note preserves your last reading position.
+- **Review a day.** Checking or reopening a step or task automatically adds a dated entry. Answers link to their questions, including across days.
+- **Set a reminder.** Schedule one independently or link it to a task. The HPC template separates a queue check from an allocation. Start with the actual grant time, preview warnings, renew or release early.
+- **Close the panel and keep working.** Click the pet, the tray menu or launch Chime again to reopen it. Drag the label above the pet to move it. Closing a window leaves the reminder service running. Quit through Settings or the tray to stop it.
+- **Work on two computers.** [Pair macOS and Ubuntu](docs/SYNC.md) over an existing SSH connection or an optional private relay. Each computer stores a full local copy. Pending changes merge when they reconnect.
+- **Let a script help.** The [JSON CLI](docs/CLI.md) reads and edits tasks, steps, progress, reminders, HPC plans and price rules. Review changes, including deletions, under 记录 → 修改记录.
 
-## Architecture
+Submitted changes are saved automatically to a private local workspace. System notifications are optional and off by default. With them off, Chime shows a small local notification and keeps the item in the panel. If Chime is not running, it checks overdue items at the next launch.
 
-```text
-                    ┌──────────────────────────────┐
-                    │   Shared SyncEnvelope (JSON) │
-                    │  iCloud/Syncthing/WebDAV/API │
-                    └──────┬────────┬────────┬─────┘
-                           │        │        │
-            ┌──────────────┘        │        └──────────────┐
-            ▼                       ▼                       ▼
-  Analysis Node (Python)    Desktop (Rust + CPUI)    Mobile (PWA + Push)
-  pushes target_price,      pet overlay + todos +    todos & target-price
-  thesis, planned_qty       A-share/ETF + Verre      alerts (no pet needed)
-```
+## Build and run
 
-- `crates/chime-core` — Zero-UI shared core: `SyncEnvelope` schema v1, deterministic LWW + tombstone merge (including per-step todo merge), `LocalFileSyncTransport`, A-share/ETF symbol normalization & 3-decimal formatting, Petdex manifest discovery, and lightweight Verre status types.
-- `crates/chime-desktop` — Cross-platform desktop PoC powered by `cpui 0.4.3` (macOS 13+, Windows 10+, Linux).
-- `docs/SYNC_SCHEMA.md` — Sync protocol documentation and JSON schema examples.
-- `examples/push_analysis_alert.py` — Sample script showing how an external analysis device pushes alerts into the shared `sync_state.json`.
-
-## Quick Start
-
-### Prerequisites
-- Rust stable toolchain (1.89+ recommended)
-- On Linux: `libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libdbus-1-dev pkg-config`
-
-### Test & Run
+Use a current stable Rust toolchain. On Ubuntu install the [Linux build dependencies](.github/workflows/ci.yml).
 
 ```bash
-# Run core unit tests (sync merge, tombstones, per-step LWW, ETF rules, Petdex discovery)
-cargo test --workspace
-
-# Run the CPUI desktop app
-cargo run --release -p chime-desktop
-
-# Optional: simulate a remote analysis machine pushing an ETF alert
-python3 examples/push_analysis_alert.py ./sync_state.json
+cargo run --release --locked -p chime-desktop
+# Disposable sample workspace, no shared file or system notifications
+cargo run --release --locked -p chime-desktop -- --demo
 ```
 
-### Environment Variables
+On macOS, build the application bundle to enable the system notification option. Open the resulting app in Finder or use the command below. The bundle is signed locally with an ad hoc signature and has no notarization.
 
-| Variable | Description |
-| :--- | :--- |
-| `CHIME_SYNC_PATH` | Override shared `sync_state.json` location (e.g. inside iCloud Drive or Syncthing). Defaults to standard OS app-data directory. |
-| `CHIME_DEVICE_ID` | Custom device identifier used for LWW tie-breaking (defaults to `desktop-<os>`). |
-| `CHIME_PET_PNG` | Path to a local transparent PNG displayed in the floating pet overlay window. |
+```bash
+bash scripts/package-macos.sh
+open target/release/Chime.app
+```
 
-## Roadmap
+On Ubuntu, run `bash scripts/install-linux.sh` in the source tree, or `bash install-linux.sh` from the Linux release archive. This adds a Chime launcher and `~/.local/bin/chime-desktop` for the current user.
 
-- [x] Shared `SyncEnvelope` schema v1 & deterministic LWW merge (`chime-core`)
-- [x] Cross-platform `CPUI` desktop PoC with transparent click-through pet overlay
-- [x] A-share stock & ETF/LOF/REIT code normalization and 3-decimal price formatting
-- [x] Cross-platform CI/CD (macOS, Windows, Linux)
-- [ ] Live A-share/ETF quote poller (Tencent primary / Sina fallback) & market-hours clock
-- [ ] Animated Petdex `spritesheet.webp` playback inside `chime-desktop`
-- [ ] Read-only local Verre agent status bar
-- [ ] Lightweight sync HTTP server + minimal mobile PWA + Bark/Feishu push
+## Agent access
+
+Use the same executable as the app. On macOS the bundled executable is `Chime.app/Contents/MacOS/chime-desktop`. For a temporary workspace with a source build, try the following from the repository root.
+
+```sh
+(
+  CHIME_DATA_DIR="$(mktemp -d)" || exit 1
+  export CHIME_DATA_DIR
+  target/release/chime-desktop cli help
+  target/release/chime-desktop cli todo.add '{"title":"Read the appendix"}' --actor reader --request-id book-42
+  target/release/chime-desktop cli todo.list
+  target/release/chime-desktop cli audit.list '{"actor":"reader"}'
+)
+```
+
+For private input, send a single JSON request on standard input with `cli -`. Writes require an actor label. Supply a request ID for safe retries and a version for conditional updates. The CLI can work while the GUI is running on macOS and Ubuntu. Its local access follows the permissions of your OS account.
+
+## Local files
+
+| Platform | Default workspace |
+| --- | --- |
+| macOS | `~/Library/Application Support/chime/workspace.json` |
+| Linux | `$XDG_DATA_HOME/chime/workspace.json`, falling back to `~/.local/share/chime/workspace.json` |
+| Windows | `%APPDATA%\chime\workspace.json` |
+
+The workspace contains plain JSON. Each new workspace gets a stable UUID. Keep this file private. A clean install starts empty. No data is migrated from earlier prototypes.
+
+| Setting | Effect |
+| --- | --- |
+| `CHIME_DATA_DIR` or `--data-dir PATH` | Use a separate local directory. The command-line argument takes precedence. |
+| `CHIME_DEVICE_ID` | Choose an ID when creating a new workspace. Existing IDs are preserved. |
+| `CHIME_PET_PNG` | Load a local transparent PNG in place of the bundled static cat. Settings can list Petdex manifests. |
+| `CHIME_ACTOR` | Default CLI actor. A name supplied with the request takes precedence. |
+| `CHIME_SYNC_PATH` | Enable explicit [v1 file exchange](docs/SYNC_SCHEMA.md) in Settings for tasks, steps and price rules. This legacy file omits progress entries, reminders and preferences. |
+
+Device sync is opt-in. The shared history includes original edits, deleted content, request IDs and labels. SSH aliases, keys and notification settings remain on each computer. The optional Linux relay stores plaintext data in the chosen account. [Setup, troubleshooting and limitations](docs/SYNC.md).
+
+The [analysis example](examples/push_analysis_alert.py) writes a separate file for `--import-rules`. Each price level has its own ID and receipt. Live market quotes are still pending. Animated sprite packs, Verre, clipboard history, file transfer and mobile clients remain on the [roadmap](docs/PRODUCT.md).
+
+## Development
+
+The [core](crates/chime-core/src) contains the journal, reminder state machine and file storage. The [desktop client](crates/chime-desktop/src) owns local calendar conversion, windows, the background timer and notifications. [Interaction tests](crates/chime-desktop/src/interaction.rs) exercise the real CPUI renderer in temporary profiles without opening native windows.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+# macOS and Linux
+python3 -m unittest discover -s examples
+python3 -m unittest discover -s scripts
+```
 
 ## Contributing & Security
 

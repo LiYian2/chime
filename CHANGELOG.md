@@ -6,10 +6,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- Local-first macOS and Ubuntu pairing over SSH, optional standalone Linux relay, offline edits, resumable synchronization, read receipts and reminder handoff.
+- A JSON CLI with conditional updates and idempotent retries, usable alongside a running desktop. Added a filterable change log, including deleted records.
+- Synced HPC defaults, per-level price rule IDs, separate acknowledgments and an explicit price import command.
+- Per-user Linux installer, private relay and CLI guides, and path-remapped Unix release builds.
+- Private local workspaces with atomic saves, persistent device IDs, stale file detection and an isolated demo profile.
+- Task details, deadlines, steps, daily journals, resume cards and answers linked to earlier questions.
+- Independent and linked reminders, HPC queue and allocation templates, previews, snooze, renewal, release and catch-up after suspension.
+- A bundled static pet, tray and single-instance activation, local notices, optional native notifications and a signed macOS app bundle.
 - `chime-core` crate: shared `SyncEnvelope` schema v1 with deterministic LWW + tombstone merge and per-step todo merging.
 - `LocalFileSyncTransport` with atomic temp-file-then-rename writes for iCloud Drive / Syncthing / Dropbox workflows.
 - A-share stock and ETF/LOF/REIT symbol normalization (`sh`/`sz`/`bj`, `50/51/52/53/55/56/57/58/15/16/18`), 3-decimal fund price formatting, and candidate code extractor.
 - `Petdex` manifest (`pet.json`) discovery helpers and row-index mapping.
-- `chime-desktop` CPUI 0.4.3 desktop PoC with dual shared-state windows (floating transparent click-through pet overlay + todos/alerts/sync panel).
+- CPUI desktop interface with light and dark themes and offscreen interaction tests.
 - Cross-platform GitHub Actions CI (`fmt`, `clippy`, `test` across macOS, Windows, Linux), tag-triggered release workflow with SHA256 checksums, Dependabot, and community templates.
 - `docs/SYNC_SCHEMA.md` and `examples/push_analysis_alert.py`.

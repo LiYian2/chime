@@ -60,5 +60,11 @@ jobs:
       - name: Run Tests
         run: cargo test --workspace --locked
 
+      - name: Test price import and the optional SSH relay
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m unittest discover -s examples -p 'test_*.py'
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: Build Desktop (debug smoke check)
         run: cargo build -p chime-desktop --locked

@@ -1,8 +1,11 @@
+pub mod alarm_delta;
 pub mod local;
 pub mod petdex;
+pub mod price_delta;
 pub mod reminders;
 pub mod schema;
 pub mod stock;
+pub mod task_delta;
 pub mod tasks;
 pub mod verre;
 

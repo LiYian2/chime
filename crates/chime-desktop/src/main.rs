@@ -1,267 +1,151 @@
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod agent;
+mod background;
+mod bridge;
+mod calendar;
+mod commands;
+#[cfg(test)]
+mod interaction;
+mod platform;
+mod replica;
+mod ssh_link;
+mod timer;
+mod ui;
+mod workspace;
 
-use chime_core::{
-    discover_petdex_packs, format_price, merge_envelopes, normalize_symbol, AlertDirection,
-    AlertRepeatPolicy, LocalFileSyncTransport, PetPack, StockAlertRecord, SyncEnvelope,
-    SyncTransport, TodoPriority, TodoRecord, TodoSource, TodoStepRecord,
-};
-use cpui::{App, AppControl, Bitmap, IconName, Options, Ui, Window};
+use calendar::{now_ms, short};
+use chime_core::reminders::ReminderKind;
+use cpui::{App, AppControl, Bitmap, CursorIcon, IconName, Locale, Options, Ui, Window};
+use cpui_desktop::SingleInstance;
+use platform::{Platform, PlatformEvent};
+use std::{collections::HashSet, time::Duration};
+use timer::Timer;
+use ui::Panel;
+use workspace::{Desk, Profile};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AppTab {
-    Todos,
-    Alerts,
-    SyncAndPet,
+const PET_W: f32 = 156.;
+const PET_H: f32 = 168.;
+fn pet() -> Window {
+    Window::named("companion")
+}
+fn notice() -> Window {
+    Window::named("alarm")
 }
 
-struct ChimeApp {
-    tab: AppTab,
-    device_id: String,
-    sync_path: PathBuf,
-    envelope: SyncEnvelope,
-    new_todo_title: String,
-    last_status: String,
-    pet_locked: bool,
-    pet_pos: Option<(f32, f32)>,
-    close_pet_requested: bool,
-    pet_bitmap: Option<Bitmap>,
-    discovered_pets: Vec<PetPack>,
+fn default_pet() -> Bitmap {
+    Bitmap::from_png(include_bytes!("../assets/pet.png")).expect("bundled Chime artwork")
 }
 
-impl ChimeApp {
-    fn pet_window() -> Window {
-        Window::named("pet")
-    }
+fn options(title: &str) -> Options {
+    Options::new(title)
+        .app_id("io.github.liyian2.chime")
+        .locale(Locale::zh_cn())
+        .themes(ui::light(), ui::dark())
+}
+fn panel_options() -> Options {
+    options("Chime")
+        .size(540, 690)
+        .min_size(470, 460)
+        .centered()
+}
+fn floating(title: &str, width: f32, height: f32) -> Options {
+    options(title)
+        .size(width, height)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .focused(false)
+        .skip_taskbar(true)
+}
 
-    fn now_ms() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    }
-
-    fn home_dir() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-    }
-
-    fn default_sync_path() -> PathBuf {
-        if let Ok(explicit) = std::env::var("CHIME_SYNC_PATH") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-        if cfg!(target_os = "macos") {
-            if let Some(home) = Self::home_dir() {
-                return home.join("Library/Application Support/chime/sync_state.json");
-            }
-        } else if cfg!(target_os = "windows") {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                return PathBuf::from(appdata).join("chime").join("sync_state.json");
-            }
-        } else {
-            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-                return PathBuf::from(xdg).join("chime/sync_state.json");
-            }
-            if let Some(home) = Self::home_dir() {
-                return home.join(".local/share/chime/sync_state.json");
-            }
-        }
-        PathBuf::from("sync_state.json")
-    }
-
-    fn load_optional_pet_bitmap() -> Option<Bitmap> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("CHIME_PET_PNG") {
-            if !explicit.trim().is_empty() {
-                candidates.push(PathBuf::from(explicit));
-            }
-        }
-        candidates.push(PathBuf::from("assets/pet_idle.png"));
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(bitmap) = Bitmap::from_png(&bytes) {
-                    return Some(bitmap);
-                }
-            }
-        }
-        None
-    }
-
-    fn pet_roots() -> Vec<PathBuf> {
-        let Some(home) = Self::home_dir() else {
-            return Vec::new();
-        };
-        vec![home.join(".petdex/pets"), home.join(".codex/pets")]
-    }
-
-    fn init() -> Self {
-        let now = Self::now_ms();
-        let device_id = std::env::var("CHIME_DEVICE_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("desktop-{}", std::env::consts::OS));
-        let sync_path = Self::default_sync_path();
-
-        let mut env = SyncEnvelope::new(&device_id, now);
-        env.todos.push(TodoRecord {
-            id: "todo-welcome".into(),
-            title: "Try Chime cross-device sync & IME input".into(),
-            notes: "Shared schema lives in chime-core so desktop, analysis scripts, and mobile PWA stay aligned.".into(),
-            deadline_ms: Some(now + 3 * 3600 * 1000),
-            remind_at_ms: None,
-            priority: TodoPriority::High,
-            is_pinned: true,
-            is_completed: false,
-            snoozed_count: 0,
-            source: TodoSource::Manual,
-            linked_alert_id: Some("alert-510300".into()),
-            steps: vec![
-                TodoStepRecord {
-                    id: "step-1".into(),
-                    title: "Open the floating transparent pet overlay".into(),
-                    is_done: false,
-                    note: String::new(),
-                    updated_at_ms: now,
-                    updated_by: device_id.clone(),
-                    deleted: false,
-                },
-                TodoStepRecord {
-                    id: "step-2".into(),
-                    title: "Simulate a remote target-price push for 510300 / 159915".into(),
-                    is_done: false,
-                    note: String::new(),
-                    updated_at_ms: now,
-                    updated_by: device_id.clone(),
-                    deleted: false,
-                },
-            ],
-            updated_at_ms: now,
-            updated_by: device_id.clone(),
-            deleted: false,
-        });
-
-        env.stock_alerts.push(StockAlertRecord {
-            id: "alert-510300".into(),
-            code: "510300".into(),
-            market_symbol: normalize_symbol("510300"),
-            name: "CSI 300 ETF".into(),
-            direction: AlertDirection::BuyBelow,
-            target_price: 3.950,
-            buffer_percent: 1.5,
-            planned_qty: "5000 shares".into(),
-            thesis: "Support pullback entry".into(),
-            tags: vec!["ETF".into()],
-            analysis_source: "analysis-node".into(),
-            expires_at_ms: None,
-            repeat_policy: AlertRepeatPolicy::Every30Min,
-            is_enabled: true,
-            triggered_at_ms: None,
-            acknowledged_at_ms: None,
-            last_price: Some(3.978),
-            last_quote_at_ms: Some(now),
-            updated_at_ms: now,
-            updated_by: "analysis-node".into(),
-            deleted: false,
-        });
-
-        let transport = LocalFileSyncTransport::new(&sync_path);
-        let status = if let Ok(Some(remote)) = transport.pull() {
-            let (merged, stats) = merge_envelopes(&env, &remote, &device_id, now);
-            env = merged;
-            format!(
-                "已合并远端：待办 +{}，目标价 +{}",
-                stats.todos_added, stats.alerts_added
-            )
-        } else {
-            "就绪：点击「立即同步」生成共享文件".into()
-        };
-
-        let pet_bitmap = Self::load_optional_pet_bitmap();
-        let discovered_pets = discover_petdex_packs(&Self::pet_roots());
-
+struct Chime {
+    desk: Desk,
+    profile: Profile,
+    panel: Panel,
+    bitmap: Bitmap,
+    pet_position: Option<(f32, f32)>,
+    through: bool,
+    instance: Option<SingleInstance>,
+    platform: Option<Platform>,
+    timer: Option<Timer>,
+    pending: HashSet<String>,
+    notice_until: Option<i64>,
+    retry_after: i64,
+    background: background::Background,
+    #[cfg(unix)]
+    cli: Option<agent::ipc::Server>,
+    owner: Option<std::fs::File>,
+}
+impl Chime {
+    fn new(desk: Desk, profile: Profile, instance: Option<SingleInstance>) -> Self {
+        let bitmap = workspace::env_path("CHIME_PET_PNG")
+            .into_iter()
+            .chain([std::path::PathBuf::from("assets/pet_idle.png")])
+            .find_map(|path| Bitmap::from_png(&std::fs::read(path).ok()?).ok())
+            .unwrap_or_else(default_pet);
+        let pending = desk
+            .data()
+            .reminders
+            .unacknowledged()
+            .iter()
+            .map(|o| o.id.clone())
+            .collect();
         Self {
-            tab: AppTab::Todos,
-            device_id,
-            sync_path,
-            envelope: env,
-            new_todo_title: String::new(),
-            last_status: status,
-            pet_locked: false,
-            pet_pos: None,
-            close_pet_requested: false,
-            pet_bitmap,
-            discovered_pets,
+            desk,
+            profile,
+            instance,
+            bitmap,
+            pending,
+            pet_position: None,
+            through: false,
+            platform: None,
+            timer: None,
+            notice_until: None,
+            retry_after: 0,
+            background: background::Background::default(),
+            #[cfg(unix)]
+            cli: None,
+            owner: None,
+            panel: Panel::default(),
         }
     }
 
-    fn sync_now(&mut self) {
-        let now = Self::now_ms();
-        let transport = LocalFileSyncTransport::new(&self.sync_path);
-        let mut status = match transport.pull() {
-            Ok(Some(remote)) => {
-                let (merged, stats) =
-                    merge_envelopes(&self.envelope, &remote, &self.device_id, now);
-                self.envelope = merged;
-                format!(
-                    "已同步：待办 +{} / 更新 {}，目标价 +{} / 更新 {}",
-                    stats.todos_added,
-                    stats.todos_updated,
-                    stats.alerts_added,
-                    stats.alerts_updated
-                )
+    fn set_pet(&mut self, visible: bool) -> Result<(), String> {
+        self.desk.save(now_ms(), |w, _| {
+            w.preferences.show_pet = visible;
+            Ok(())
+        })?;
+        self.through = false;
+        Ok(())
+    }
+
+    fn open_alerts(&mut self, ui: &mut Ui<'_>) {
+        self.panel.show_alarms();
+        ui.open_window(Window::MAIN, panel_options());
+    }
+
+    fn pet_ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_click_through(self.through);
+        if self.pet_position.is_none() {
+            if let Some(screen) = ui.window_monitor() {
+                let area = screen.work_area;
+                let position = (area.x + area.w - PET_W - 22., area.y + area.h - PET_H - 14.);
+                ui.set_window_position(position.0, position.1);
+                self.pet_position = Some(position);
             }
-            Ok(None) => "已创建共享同步文件 sync_state.json".into(),
-            Err(e) => format!("读取远端失败：{e}"),
-        };
-        if let Err(e) = transport.push(&self.envelope) {
-            status = format!("写入同步文件失败：{e}");
+        } else if let Some(pos) = ui.window_position() {
+            self.pet_position = Some(pos);
         }
-        self.last_status = status;
-    }
-
-    fn simulate_remote_push(&mut self) {
-        let now = Self::now_ms();
-        let mut remote = SyncEnvelope::new("analysis-node", now);
-        remote.stock_alerts.push(StockAlertRecord {
-            id: "alert-159915".into(),
-            code: "159915".into(),
-            market_symbol: normalize_symbol("159915"),
-            name: "ChiNext ETF".into(),
-            direction: AlertDirection::BuyBelow,
-            target_price: 2.150,
-            buffer_percent: 1.0,
-            planned_qty: "10000 shares".into(),
-            thesis: "Retest prior swing low".into(),
-            tags: vec!["ETF".into(), "sync".into()],
-            analysis_source: "analysis-node".into(),
-            expires_at_ms: None,
-            repeat_policy: AlertRepeatPolicy::DailyOnce,
-            is_enabled: true,
-            triggered_at_ms: Some(now),
-            acknowledged_at_ms: None,
-            last_price: Some(2.148),
-            last_quote_at_ms: Some(now),
-            updated_at_ms: now,
-            updated_by: "analysis-node".into(),
-            deleted: false,
-        });
-        let (merged, stats) = merge_envelopes(&self.envelope, &remote, &self.device_id, now);
-        self.envelope = merged;
-        let _ = LocalFileSyncTransport::new(&self.sync_path).push(&self.envelope);
-        self.last_status = format!(
-            "已模拟远端推送 159915（新增 {} / 更新 {}）",
-            stats.alerts_added, stats.alerts_updated
-        );
-        self.tab = AppTab::Alerts;
-    }
-
-    fn pending_alert_count(&self) -> usize {
-        self.envelope
-            .stock_alerts
+        let w = self.desk.data();
+        let count = w
+            .tasks
+            .todos
+            .iter()
+            .filter(|t| !t.deleted && !t.is_completed)
+            .count();
+        let due = w.reminders.unacknowledged().len();
+        let price = w
+            .alerts
             .iter()
             .filter(|a| {
                 !a.deleted
@@ -269,312 +153,312 @@ impl ChimeApp {
                     && a.triggered_at_ms.is_some()
                     && a.acknowledged_at_ms.is_none()
             })
-            .count()
-    }
-
-    fn pending_todo_count(&self) -> usize {
-        self.envelope
-            .todos
-            .iter()
-            .filter(|t| !t.deleted && !t.is_completed)
-            .count()
-    }
-
-    fn open_pet_window(&mut self, ui: &mut Ui<'_>) {
-        let mut opts = Options::new("Chime Pet")
-            .size(180, 210)
-            .resizable(false)
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .focused(false)
-            .skip_taskbar(true);
-        if let Some((x, y)) = self.pet_pos {
-            opts = opts.position(x, y);
-        }
-        ui.open_window(Self::pet_window(), opts);
-    }
-
-    fn render_pet_overlay(&mut self, ui: &mut Ui<'_>) {
-        ui.set_click_through(self.pet_locked);
-        self.pet_pos = ui.window_position().or(self.pet_pos);
-
-        let todo_count = self.pending_todo_count();
-        let alert_count = self.pending_alert_count();
-
+            .count();
+        let title = if due > 0 {
+            format!("{due} 条提醒")
+        } else if price > 0 {
+            format!("{price} 条价位")
+        } else if count > 0 {
+            format!("待办 {count}")
+        } else {
+            "Chime".into()
+        };
+        let theme = ui.theme();
         ui.column()
             .fill()
             .items_center()
             .justify_end()
-            .gap(4)
-            .p(6)
-            .drag_window()
+            .gap(2)
+            .p(3)
             .children(|ui| {
-                ui.row().gap(4).items_center().children(|ui| {
-                    if alert_count > 0 {
-                        ui.badge(format!("到价 {alert_count}")).danger();
-                    }
-                    if todo_count > 0 {
-                        ui.badge(format!("待办 {todo_count}")).primary();
-                    }
-                    if !self.pet_locked
-                        && ui
-                            .button("Close")
-                            .icon(IconName::Close)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .clicked()
-                    {
-                        ui.close_window();
-                    }
-                });
-
-                if let Some(bitmap) = &self.pet_bitmap {
-                    ui.image(bitmap).w(148).h(148);
-                } else {
-                    ui.card().p(14).gap(4).items_center().children(|ui| {
-                        ui.text("Chime");
-                        ui.text("设置 CHIME_PET_PNG").muted();
+                ui.row()
+                    .drag_window()
+                    .items_center()
+                    .gap(5)
+                    .bg(theme.surface)
+                    .rounded_full()
+                    .px(9)
+                    .py(4)
+                    .border(1, theme.border)
+                    .children(|ui| {
+                        ui.icon(IconName::GripVertical)
+                            .size(13)
+                            .text_color(theme.muted_foreground);
+                        ui.text(&title)
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(if due > 0 { theme.danger } else { theme.accent });
                     });
+                let (_, hit) = ui
+                    .column()
+                    .items_center()
+                    .w_fill()
+                    .children_with_response(|ui| {
+                        ui.image(&self.bitmap).size(128, 128).alt("打开 Chime");
+                    });
+                if hit.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if !self.through {
+                    ui.tooltip(&hit, "点击打开面板，拖动上方标签移动");
+                    if hit.clicked() {
+                        if due > 0 {
+                            self.open_alerts(ui)
+                        } else {
+                            ui.open_window(Window::MAIN, panel_options())
+                        }
+                    }
                 }
             });
     }
 
-    fn render_main(&mut self, ui: &mut Ui<'_>) {
-        let pet_open = ui.is_window_open(Self::pet_window());
-
-        ui.column().fill().p(16).gap(12).children(|ui| {
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.column().gap(2).children(|ui| {
-                    ui.heading("Chime · CPUI Desktop");
-                    ui.text(format_args!("设备 {} · Sync Schema v1", self.device_id))
-                        .muted();
-                });
+    /// When system notifications are off or unavailable, show one small,
+    /// non-focusing notice. Outstanding occurrences remain in the panel.
+    fn notice_ui(&mut self, ui: &mut Ui<'_>) {
+        let now = now_ms();
+        let Some(end) = self.notice_until.filter(|&end| end > now) else {
+            ui.close_window();
+            return;
+        };
+        let due = self.desk.data().reminders.unacknowledged();
+        let Some(first) = due.iter().max_by_key(|o| (o.fired_at_ms, o.due_ms)) else {
+            ui.close_window();
+            return;
+        };
+        if let Some(screen) = ui.window_monitor() {
+            let area = screen.work_area;
+            ui.set_window_position(area.x + area.w - 338., area.y + 24.);
+        }
+        ui.request_repaint_after(Duration::from_millis((end - now) as u64));
+        let (_, hit) = ui.card().fill().gap(6).p(14).children_with_response(|ui| {
+            ui.row().items_center().gap(8).w_fill().children(|ui| {
+                ui.icon(IconName::Bell);
+                ui.text(format!("Chime  ·  {} 条提醒", due.len()))
+                    .font_semibold();
                 ui.spacer();
                 if ui
-                    .button(if pet_open {
-                        "收起桌宠"
-                    } else {
-                        "召唤桌宠"
-                    })
-                    .primary()
+                    .button("收起")
+                    .ghost()
                     .small()
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .tooltip("收起")
                     .clicked()
                 {
-                    if pet_open {
-                        self.close_pet_requested = true;
-                    } else {
-                        self.open_pet_window(ui);
+                    ui.close_window();
+                }
+            });
+            ui.text(&first.title).font_semibold().truncate().w_fill();
+            ui.text("点此查看或稍后提醒").muted().text_sm();
+        });
+        if hit.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if hit.clicked() {
+            self.open_alerts(ui);
+            ui.close_window();
+        }
+    }
+
+    fn check_alarms(&mut self, app: &mut AppControl<'_>, now: i64) {
+        if self.retry_after > now {
+            return;
+        }
+        let Some(platform) = &self.platform else {
+            return;
+        };
+        let due = self
+            .background
+            .deadline(&self.desk, now)
+            .is_some_and(|at| at <= now);
+        let newly = match if due {
+            self.desk.poll(now)
+        } else {
+            Ok(Vec::new())
+        } {
+            Ok(newly) => newly,
+            Err(e) => {
+                self.panel.error(e);
+                self.retry_after = now + 15_000;
+                if let Some(timer) = &self.timer {
+                    timer.arm(Some(self.retry_after));
+                }
+                return;
+            }
+        };
+        self.retry_after = 0;
+        let w = self.desk.data();
+        if let Some(timer) = &self.timer {
+            timer.arm(self.background.deadline(&self.desk, now));
+        }
+        let outstanding: HashSet<_> = w
+            .reminders
+            .unacknowledged()
+            .into_iter()
+            .map(|o| o.id.clone())
+            .collect();
+        for id in self.pending.difference(&outstanding) {
+            platform.clear(id);
+        }
+        self.pending = outstanding;
+        if self.pending.is_empty() && app.windows().contains(&notice()) {
+            app.close_window(notice());
+        }
+        let mut local_notice = false;
+        for o in newly {
+            if w.preferences.notifications && !self.profile.is_demo() {
+                let body = match w.reminders.get(&o.reminder_id).map(|r| &r.kind) {
+                    Some(ReminderKind::HpcAllocation { expires_at_ms, .. }) => {
+                        format!("资源将在 {} 回收", short(*expires_at_ms))
+                    }
+                    Some(ReminderKind::HpcQueue) => "查看资源是否已获批".into(),
+                    _ => format!("计划于 {} 提醒", short(o.scheduled_ms)),
+                };
+                match platform.notify(&o.id, &o.title, &body) {
+                    Ok(()) => continue,
+                    Err(e) => self.panel.error(format!("{e}。已切换到桌面提示。")),
+                }
+            }
+            local_notice = true;
+        }
+        if local_notice {
+            self.notice_until = Some(now + 15_000);
+            // Opening an existing CPUI window focuses it. A second alarm only
+            // changes the existing notice's text and extends its timeout.
+            if !app.windows().contains(&notice()) {
+                app.open_window(notice(), floating("Chime 提醒", 314., 112.));
+            }
+        }
+    }
+}
+
+impl App for Chime {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.platform.is_none() {
+            self.platform = Some(Platform::new(app.waker(), self.instance.take()));
+            #[cfg(unix)]
+            if let Some(owner) = self.owner.as_ref().filter(|_| !self.profile.is_demo()) {
+                match agent::ipc::Server::start(owner, app.waker()) {
+                    Ok(server) => self.cli = Some(server),
+                    Err(e) => self.panel.error(format!("本机 CLI 连接未启用。{e}")),
+                }
+            }
+            match Timer::start(app.waker()) {
+                Ok(t) => self.timer = Some(t),
+                Err(e) => self
+                    .panel
+                    .error(format!("无法启动提醒计时器。请重启 Chime。{e}")),
+            }
+        }
+        let platform = self.platform.as_ref().unwrap();
+        let tray = platform.tray_available();
+        let events = platform.events();
+        let mut show = app.reopened();
+        let mut activation = None;
+        for event in events {
+            match event {
+                PlatformEvent::Quit => {
+                    app.quit();
+                    return;
+                }
+                PlatformEvent::ShowPet => {
+                    if let Err(e) = self.set_pet(true) {
+                        self.panel.error(e);
+                        show = true;
                     }
                 }
-            });
-
-            let tabs = [
-                (AppTab::Todos, "待办同步"),
-                (AppTab::Alerts, "目标价同步"),
-                (AppTab::SyncAndPet, "跨端与桌宠"),
-            ];
-            ui.tabs(&mut self.tab, &tabs);
-
-            match self.tab {
-                AppTab::Todos => self.render_todos_tab(ui),
-                AppTab::Alerts => self.render_alerts_tab(ui),
-                AppTab::SyncAndPet => self.render_sync_tab(ui),
-            }
-
-            ui.spacer();
-            ui.separator();
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.text(self.last_status.as_str()).muted();
-                ui.spacer();
-                if ui.button("立即同步").small().clicked() {
-                    self.sync_now();
+                PlatformEvent::OpenPanel(token) => {
+                    show = true;
+                    activation = token
                 }
-            });
-        });
-    }
-
-    fn render_todos_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().gap(8).children(|ui| {
-            let submitted = ui
-                .text_input(&mut self.new_todo_title)
-                .placeholder("输入新待办（支持中文输入法）")
-                .w_fill()
-                .submitted();
-            if (ui.button("添加").small().clicked() || submitted)
-                && !self.new_todo_title.trim().is_empty()
-            {
-                let now = Self::now_ms();
-                let title = self.new_todo_title.trim().to_string();
-                self.new_todo_title.clear();
-                self.envelope.todos.insert(
-                    0,
-                    TodoRecord {
-                        id: format!("todo-{now}"),
-                        title,
-                        notes: String::new(),
-                        deadline_ms: None,
-                        remind_at_ms: None,
-                        priority: TodoPriority::Normal,
-                        is_pinned: false,
-                        is_completed: false,
-                        snoozed_count: 0,
-                        source: TodoSource::Manual,
-                        linked_alert_id: None,
-                        steps: Vec::new(),
-                        updated_at_ms: now,
-                        updated_by: self.device_id.clone(),
-                        deleted: false,
-                    },
-                );
-                self.last_status = "已新增待办，记得点「立即同步」写入共享文件".into();
-            }
-        });
-
-        ui.scroll().w_fill().gap(8).children(|ui| {
-            let now = Self::now_ms();
-            let device = self.device_id.clone();
-            for todo in &mut self.envelope.todos {
-                if todo.deleted {
-                    continue;
+                PlatformEvent::NotificationClicked(id) => {
+                    self.panel.show_occurrence(id);
+                    show = true
                 }
-                ui.key(todo.id.as_str(), |ui| {
-                    ui.card().w_fill().p(10).gap(6).children(|ui| {
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
-                            let prev = todo.is_completed;
-                            ui.checkbox(&mut todo.is_completed, todo.title.as_str());
-                            if todo.is_completed != prev {
-                                todo.updated_at_ms = now;
-                                todo.updated_by = device.clone();
-                            }
-                            ui.spacer();
-                            if todo.priority == TodoPriority::High {
-                                ui.badge("重要").danger();
-                            }
-                        });
-
-                        if !todo.steps.is_empty() {
-                            let done = todo.steps.iter().filter(|s| s.is_done).count();
-                            ui.progress(done as f64 / todo.steps.len() as f64).w_fill();
-                            for step in &mut todo.steps {
-                                let prev = step.is_done;
-                                ui.checkbox(&mut step.is_done, step.title.as_str());
-                                if step.is_done != prev {
-                                    step.updated_at_ms = now;
-                                    step.updated_by = device.clone();
-                                }
-                            }
-                        }
-                    });
-                });
             }
-        });
-    }
-
-    fn render_alerts_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
-            ui.text("来自本机与分析机的 A股 / ETF 目标价").muted();
-            ui.spacer();
-            if ui.button("模拟分析机推送 ETF").small().clicked() {
-                self.simulate_remote_push();
-            }
-        });
-
-        ui.scroll().w_fill().gap(8).children(|ui| {
-            let now = Self::now_ms();
-            let device = self.device_id.clone();
-            for alert in &mut self.envelope.stock_alerts {
-                if alert.deleted {
-                    continue;
-                }
-                let price_str = format_price(alert.target_price, &alert.code);
-                let dir_label = match alert.direction {
-                    AlertDirection::BuyBelow => "低吸 ≤",
-                    AlertDirection::SellAbove => "高抛 ≥",
-                };
-                let is_triggered =
-                    alert.triggered_at_ms.is_some() && alert.acknowledged_at_ms.is_none();
-
-                ui.key(alert.id.as_str(), |ui| {
-                    ui.card().w_fill().p(10).gap(4).children(|ui| {
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
-                            ui.text(format_args!("{} ({})", alert.name, alert.code));
-                            if is_triggered {
-                                ui.badge("已到价!").danger();
-                            }
-                            ui.spacer();
-                            ui.text(format_args!("{dir_label} ¥{price_str}")).mono();
-                        });
-                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            ui.text(format_args!(
-                                "来源: {} · {} · {}",
-                                alert.analysis_source, alert.planned_qty, alert.thesis
-                            ))
-                            .muted();
-                            ui.spacer();
-                            if is_triggered && ui.button("已挂单").small().primary().clicked() {
-                                alert.acknowledged_at_ms = Some(now);
-                                alert.updated_at_ms = now;
-                                alert.updated_by = device.clone();
-                                self.last_status = format!("已确认 {} 挂单状态", alert.code);
-                            }
-                        });
-                    });
-                });
-            }
-        });
-    }
-
-    fn render_sync_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.card().w_fill().p(12).gap(8).children(|ui| {
-            ui.text("悬浮透明桌宠");
-            ui.switch(&mut self.pet_locked, "鼠标穿透锁定（click_through）");
-            ui.text("可通过环境变量 CHIME_PET_PNG 指定自定义透明底 PNG。")
-                .muted();
-        });
-
-        ui.card().w_fill().p(12).gap(6).children(|ui| {
-            ui.text("共享同步文件（CHIME_SYNC_PATH 可覆盖）");
-            ui.text(self.sync_path.to_string_lossy()).mono().muted();
-            ui.text("可将此路径放入 iCloud Drive / Syncthing / Dropbox 实现跨设备同步。")
-                .muted();
-        });
-
-        ui.card().w_fill().p(12).gap(6).children(|ui| {
-            ui.text(format_args!(
-                "已发现本机 Petdex / Codex 角色包：{} 个",
-                self.discovered_pets.len()
-            ));
-            for pack in &self.discovered_pets {
-                ui.text(format_args!("• {} ({})", pack.display_name, pack.id))
-                    .muted();
-            }
-        });
-    }
-}
-
-impl App for ChimeApp {
-    fn update(&mut self, app: &mut AppControl<'_>) {
-        if self.close_pet_requested {
-            self.close_pet_requested = false;
-            app.close_window(Self::pet_window());
         }
-        if app.windows().is_empty() {
-            app.quit();
+        if show {
+            app.open_window(Window::MAIN, panel_options());
+            app.focus_window_with_token(Window::MAIN, activation.as_deref());
         }
+        let panel_open = show || app.windows().contains(&Window::MAIN);
+        if !panel_open && !tray {
+            self.through = false;
+        }
+        let visible = self.desk.data().preferences.show_pet || (!panel_open && !tray);
+        match (visible, app.windows().contains(&pet())) {
+            (true, false) => {
+                let mut options = floating("Chime 桌宠", PET_W, PET_H);
+                if let Some((x, y)) = self.pet_position {
+                    options = options.position(x, y);
+                }
+                app.open_window(pet(), options);
+            }
+            (false, true) => app.close_window(pet()),
+            _ => {}
+        }
+        let now = now_ms();
+        if !self.profile.is_demo() {
+            self.background.update(&mut self.desk, app.waker(), now);
+            #[cfg(unix)]
+            if let Some(server) = &self.cli {
+                server.drain(&mut self.desk);
+            }
+        }
+        self.check_alarms(app, now);
+        self.background.publish(&self.desk);
     }
-
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if ui.window() == Self::pet_window() {
-            self.render_pet_overlay(ui);
+        if ui.window() == pet() {
+            self.pet_ui(ui);
+        } else if ui.window() == notice() {
+            self.notice_ui(ui);
         } else {
-            self.render_main(ui);
+            self.panel_ui(ui);
         }
     }
 }
 
+struct StartupError(String);
+impl App for StartupError {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().gap(15).p(24).children(|ui| {
+            ui.heading("无法打开工作区");
+            ui.text(&self.0).selectable();
+            ui.text("原文件已保留。请检查文件、目录权限和剩余空间，再重新启动。")
+                .muted();
+            if ui.button("退出").clicked() {
+                ui.quit()
+            }
+        });
+    }
+}
+fn launch() -> Result<Option<Chime>, String> {
+    let profile = Profile::load()?;
+    let Some(instance) = platform::acquire_instance(&profile.dir)? else {
+        return Ok(None);
+    };
+    let owner = agent::ipc::wait_for_owner(&profile.dir)?;
+    let desk = profile.open(now_ms())?;
+    let mut app = Chime::new(desk, profile, Some(instance));
+    app.owner = Some(owner);
+    Ok(Some(app))
+}
 fn main() -> Result<(), cpui::Error> {
-    let app = ChimeApp::init();
-    cpui::run(Options::new("Chime").size(460, 560), app)
+    match commands::handle() {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+    match launch() {
+        Ok(Some(app)) => cpui::run(panel_options().icon(default_pet()), app),
+        Ok(None) => Ok(()),
+        Err(e) => {
+            eprintln!("{e}");
+            cpui::run(options("Chime").size(470, 320), StartupError(e))
+        }
+    }
 }

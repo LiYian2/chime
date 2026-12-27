@@ -186,35 +186,40 @@ fn wins_lww(candidate_ts: i64, candidate_by: &str, current_ts: i64, current_by: 
     (candidate_ts, candidate_by) > (current_ts, current_by)
 }
 
-fn merge_steps(local: &[TodoStepRecord], remote: &[TodoStepRecord]) -> Vec<TodoStepRecord> {
-    let mut map: BTreeMap<String, TodoStepRecord> = BTreeMap::new();
-    for s in local {
-        map.insert(s.id.clone(), s.clone());
-    }
-    for rs in remote {
-        match map.get(&rs.id) {
-            None => {
-                map.insert(rs.id.clone(), rs.clone());
-            }
-            Some(ls) => {
-                if wins_lww(
-                    rs.updated_at_ms,
-                    &rs.updated_by,
-                    ls.updated_at_ms,
-                    &ls.updated_by,
-                ) {
-                    map.insert(rs.id.clone(), rs.clone());
-                }
-            }
+/// Without a common change journal, merge by record ID and retain both
+/// ordered step lists. A deleted ID is never implicitly reused.
+pub(crate) fn merge_step(steps: &mut Vec<TodoStepRecord>, incoming: &TodoStepRecord) {
+    if let Some(old) = steps.iter_mut().find(|s| s.id == incoming.id) {
+        if (
+            incoming.deleted,
+            incoming.updated_at_ms,
+            &incoming.updated_by,
+        ) > (old.deleted, old.updated_at_ms, &old.updated_by)
+        {
+            old.clone_from(incoming);
         }
+    } else {
+        steps.push(incoming.clone());
     }
-    let mut out: Vec<TodoStepRecord> = map.into_values().collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
 }
 
-/// Conflict-free deterministic merge suitable for offline multi-device sync
-/// (file sync / iCloud Drive / Syncthing / WebDAV / HTTP REST / mobile PWA).
+pub(crate) fn merge_initial_task(local: &mut TodoRecord, incoming: &TodoRecord) {
+    let mut steps = std::mem::take(&mut local.steps);
+    for step in &incoming.steps {
+        merge_step(&mut steps, step);
+    }
+    if (
+        incoming.deleted,
+        incoming.updated_at_ms,
+        &incoming.updated_by,
+    ) > (local.deleted, local.updated_at_ms, &local.updated_by)
+    {
+        local.clone_from(incoming);
+    }
+    local.steps = steps;
+}
+
+/// Legacy v1 snapshots only. Native desktop sync uses the per-writer journal.
 pub fn merge_envelopes(
     local: &SyncEnvelope,
     remote: &SyncEnvelope,
@@ -223,36 +228,22 @@ pub fn merge_envelopes(
 ) -> (SyncEnvelope, MergeStats) {
     let mut stats = MergeStats::default();
 
-    // Merge Todos (+ per-step LWW)
-    let mut todo_map: BTreeMap<String, TodoRecord> = BTreeMap::new();
-    for t in &local.todos {
-        todo_map.insert(t.id.clone(), t.clone());
-    }
+    let mut todos = local.todos.clone();
+    let mut added: Vec<TodoRecord> = Vec::new();
     for rt in &remote.todos {
-        match todo_map.get(&rt.id) {
-            None => {
-                todo_map.insert(rt.id.clone(), rt.clone());
-                stats.todos_added += 1;
-            }
-            Some(lt) => {
-                let merged_steps = merge_steps(&lt.steps, &rt.steps);
-                let steps_changed = merged_steps != lt.steps;
-                let remote_wins = wins_lww(
-                    rt.updated_at_ms,
-                    &rt.updated_by,
-                    lt.updated_at_ms,
-                    &lt.updated_by,
-                );
-
-                let mut next = if remote_wins { rt.clone() } else { lt.clone() };
-                next.steps = merged_steps;
-                if remote_wins || steps_changed {
-                    stats.todos_updated += 1;
-                }
-                todo_map.insert(next.id.clone(), next);
-            }
+        if let Some(lt) = todos.iter_mut().find(|t| t.id == rt.id) {
+            let before = lt.clone();
+            merge_initial_task(lt, rt);
+            stats.todos_updated += usize::from(before != *lt);
+        } else if let Some(lt) = added.iter_mut().find(|t| t.id == rt.id) {
+            merge_initial_task(lt, rt);
+        } else {
+            added.push(rt.clone());
+            stats.todos_added += 1;
         }
     }
+    added.append(&mut todos);
+    let todos = added;
 
     // Merge Stock Alerts
     let mut alert_map: BTreeMap<String, StockAlertRecord> = BTreeMap::new();
@@ -278,9 +269,6 @@ pub fn merge_envelopes(
             }
         }
     }
-
-    let mut todos: Vec<TodoRecord> = todo_map.into_values().collect();
-    todos.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
 
     let mut stock_alerts: Vec<StockAlertRecord> = alert_map.into_values().collect();
     stock_alerts.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));

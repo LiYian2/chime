@@ -1,0 +1,135 @@
+# 让 Agent 使用 Chime
+
+命令名是 `chime-desktop`。macOS 应用包里的程序位于 `Chime.app/Contents/MacOS/chime-desktop`，Ubuntu 安装后位于 `~/.local/bin/chime-desktop`。下文假设该命令已经在 `PATH` 中。
+
+```sh
+chime-desktop cli help
+chime-desktop cli todo.list '{"is_completed":false}'
+chime-desktop cli audit.list '{"actor":"reader","limit":5}'
+```
+
+`cli help` 返回机器可读的操作目录。每条命令输出一个 JSON 对象。可以在 macOS 或 Ubuntu 桌面版运行时调用，应用会接收请求并更新显示。桌面版关闭时，命令会自行打开本机工作区、完成操作并退出。无需图形会话。
+
+## 从一次阅读记录开始
+
+写入必须声明 `actor`，例如 `reader`，可以通过 `--actor`、请求体或环境变量 `CHIME_ACTOR` 设置。使用稳定的 `request_id` 时，相同操作重试会返回原来的 ID。以下命令会在当前工作区创建一件待办。
+
+```sh
+chime-desktop cli todo.add '{"title":"读论文","notes":"先看方法部分"}' --actor reader --request-id paper-42
+```
+
+脚本推荐使用 `cli -`，将整条请求通过标准输入传入，避免笔记出现在命令行历史中。下面的 Python 示例创建一个**临时工作区**，演示读取、补进度、带版本检查修改、删除和查历史。脚本结束即清理临时目录。使用正式工作区时去掉 `--data-dir` 和它的路径参数。
+
+```python
+import json
+import os
+import subprocess
+import tempfile
+
+def call(directory, action, params, **options):
+    command = [os.environ.get("CHIME_BIN", "chime-desktop"),
+               "--data-dir", directory, "cli", "-"]
+    body = {"action": action, "params": params, **options}
+    proc = subprocess.run(command, input=json.dumps(body), text=True,
+                          encoding="utf-8", capture_output=True, check=False)
+    reply = json.loads(proc.stdout)
+    if not reply["ok"]:
+        raise RuntimeError(reply["error"])
+    return reply
+
+with tempfile.TemporaryDirectory() as folder:
+    added = call(folder, "todo.add", {"title": "读论文"},
+                 actor="reader", request_id="paper-42")
+    task = added["result"]["id"]
+    call(folder, "progress.add", {"todo_id": task, "position": "第 12 页",
+         "question": "式 4 的条件是什么？", "next_action": "查阅附录 B"},
+         actor="reader", request_id="paper-42-page-12")
+    current = call(folder, "todo.get", {"id": task})
+    print(current["result"]["resume"])
+    edited = call(folder, "todo.update", {"id": task, "notes": "先看附录"},
+                  actor="reader", request_id="paper-42-notes",
+                  if_version=current["version"])
+    removed = call(folder, "todo.delete", {"id": task}, actor="reader",
+                   request_id="paper-42-close", if_version=edited["version"])
+    print(call(folder, "audit.get", {"id": removed["audit_id"]})["result"])
+    print(call(folder, "audit.list", {"record_id": task})["result"])
+```
+
+## 请求和结果
+
+用 `cli 操作名` 时可省略空参数对象，或把单个 `-` 放在操作名后，仅从标准输入读取参数对象。用 `cli -` 时请发送下面这种完整对象。所有时间点均为 Unix 毫秒整数，`leads_ms` 是提前量的毫秒数。
+
+```json
+{
+  "action": "todo.add",
+  "params": {"title": "读论文"},
+  "actor": "reader",
+  "request_id": "paper-42"
+}
+```
+
+- 成功时退出码为 0，`ok` 为 `true`。`result` 是查询结果或写入对象的 ID 等信息。`version` 是当前共享数据的版本。`changed` 表示本次是否产生实际修改，`audit_id` 可用于 `audit.get`，`replayed` 表示复用了之前的回执。
+- 写入时可传 `--if-version` 或 `if_version`。版本覆盖整个工作区的业务变更，若读取后有其他写入，会返回 `version_conflict`。此时应重新读取，核对差异后再提交。
+- `actor` 和 `request_id` 各允许 1 至 128 个 UTF-8 字节。重试时保持操作者、操作名、参数和请求编号一致。相同操作者用原编号换参数会得到 `request_conflict`。没有实际变化的带编号写入也会保留回执，不计入修改次数。
+- 另一台设备收到该回执后也能识别重试。两台完全断联时，重试应针对原设备。若在两端离线分别执行相同编号，重连时保留双方的实际写入，后续重试会报告冲突。用 `audit.list` 按 `actor` 和 `request_id` 核对。
+- 失败时退出码非零，检查 `error.code` 和 `error.message`。`invalid_request` 表示请求或查询无效，`write_failed` 表示修改没有提交，`workspace` 或 `busy` 表示本机工作区不可用。若为 `unconfirmed`，客户端未收到回执，请先查历史或使用原编号重试。单次请求上限 256 KiB。操作名、参数名和大小写必须匹配，拒绝重复字段。
+- 默认查询读本机已保存状态。`sync.state` 的 `off`、`paused`、`background` 分别表示关闭同步、暂停、由桌面后台处理。无界面写入保存后会尝试一次交换。`waiting` 表示已送到中转，`confirmed` 表示对方已读入，`pending` 表示本机已保存、联网后需再次同步。`local` 表示只做了本机操作。`--defer-sync` 可跳过无界面写入后的即时交换，之后的后台同步仍会发送这次修改。
+- 无界面时想先拉取最新记录，可以先运行 `chime-desktop --sync-once`。该命令会双向交换。持续定时提醒需要至少一个桌面端正在运行。
+
+## 操作目录
+
+### 待办、步骤和进度
+
+| 操作 | 参数和行为 |
+| --- | --- |
+| `todo.list` | 可选 `is_completed`、`include_deleted`，默认隐藏已删任务及步骤 |
+| `todo.get` | `id`，可选 `include_deleted`。返回步骤、`resume` 和 `open_questions` |
+| `todo.add` | `title`，可选 `notes`、`deadline_ms` |
+| `todo.update` | `id`，按需修改 `title`、`notes`、`deadline_ms`、`is_completed`。`deadline_ms` 用 `null` 清空 |
+| `todo.delete` | `id`。删除和完成均会取消关联提醒 |
+| `step.add` | `todo_id`、`title` |
+| `step.update` | `todo_id`、步骤 `id`，按需修改 `title`、`is_done` |
+| `step.delete` | `todo_id`、步骤 `id` |
+| `progress.list` | 可选 `todo_id`、`day`（当地日期 `YYYY-MM-DD`）。保留已删任务的进度 |
+| `progress.add` | `todo_id`，可选 `step_id`。从 `position`、`note`、`question`、`next_action` 中至少填一项 |
+| `progress.answer` | `todo_id`、问题记录的 `id`、`answer`。返回答案 ID 和原问题 ID |
+
+### 提醒和 HPC
+
+| 操作 | 参数和行为 |
+| --- | --- |
+| `reminder.list` | 可选 `todo_id`、`include_history`。默认返回有效计划及其待提醒或待确认的 `occurrences` |
+| `reminder.get` | 计划 `id`，含该计划的全部触发历史 |
+| `reminder.add` | `title`、未来的 `due_ms`，可选未完成的 `todo_id` |
+| `reminder.update` | 计划 `id`，可改 `title` 或 `due_ms`，用于定时提醒或排队检查 |
+| `reminder.delete` | 计划 `id`，取消计划并保留历史 |
+| `reminder.ack` | `occurrence_id`，从 `occurrences` 中取状态为 `fired` 的那条 ID |
+| `reminder.snooze` | `occurrence_id`、未来的 `until_ms` |
+| `hpc.get` | 查看默认模板 |
+| `hpc.update` | 可改 `days`、`hours` 和 `leads_ms`。模板可选提前量为 `86400000`、`7200000`、`900000`、`60000` |
+| `hpc.queue` | `due_ms`，可选 `title` |
+| `hpc.allocate` | 可填 `id`、`title`、`start_ms`、`expires_at_ms`、`leads_ms`。省略 ID 新建，有 ID 时获批或续期。新计划默认使用模板 |
+| `hpc.release` | 已分配计划的 `id`。只结束 Chime 提醒，不操作集群 |
+
+### 价位和修改记录
+
+| 操作 | 参数和行为 |
+| --- | --- |
+| `price.list` | 可选六位字符串 `code` |
+| `price.get` | 规则 `id` |
+| `price.add` | 六位字符串 `code`、`direction`（`buy_below` 或 `sell_above`）、正数 `target_price`。可自定非重复 `id`，每档一个 |
+| `price.update` | `id` 和要改的字段。支持证券代码、`market_symbol`、方向、目标价、`name`、`buffer_percent`、`planned_qty`、`thesis`、`tags`、`analysis_source`、`expires_at_ms`、`repeat_policy`、`is_enabled`。修改目标价或方向会清除旧触发和确认 |
+| `price.delete` | `id`，保留删除记录且不复用旧 ID |
+| `price.ack` | `id`、`expected_triggered_at_ms`。使用当前规则的 `triggered_at_ms`，防止误确认另一条新事件 |
+| `audit.list` | 可按 `record_id`、`actor`、`request_id`、`action` 过滤。默认最近 30 条，`limit` 为 1 至 200。翻页用 `before` 传上页最后的修改 ID |
+| `audit.get` | 用修改记录的 `id` 查看来源、操作者、设备、时间和每项改动的 `before` 与 `after` |
+
+进度和修改记录只追加。`changes` 记录写入当时看到的差异。若离线新增的提醒在合并时因待办关闭而自动撤销，`automatic` 单独标记这个结果。普通查询、失败写入和无变化重试不产生虚假修改记录。
+
+![桌面端可按 CLI 来源筛选，展开查看前后值](screens/audit.png)
+
+## 访问边界
+
+CLI 使用本机账户的文件权限。正在运行的 macOS 或 Ubuntu 客户端通过本机私有 Unix 套接字接收请求。`actor` 是调用者声明的标签，不验证真实身份。此功能用于个人回溯，不能防止拥有工作区文件写权限的人篡改记录。
+
+启用[设备同步](SYNC.md)后，修改记录、删前内容和带编号写入的参数及结果会随历史同步。请勿把密码、令牌等填进参数或请求编号。CLI 不提供清除审计记录、获取 SSH 凭据、执行系统命令、读取剪贴板、获取实时行情或交易的接口。

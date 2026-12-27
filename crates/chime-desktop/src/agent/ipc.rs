@@ -1,0 +1,333 @@
+//! Only one writer owns a profile, including when different launchers provide
+//! different TMPDIR or XDG_RUNTIME_DIR values. A live GUI runs commands on its
+//! normal event loop. No additional TCP ports, polling or CLI daemon.
+use super::{Error, Request};
+use crate::{
+    bridge,
+    calendar::now_ms,
+    replica::SyncConfig,
+    workspace::{Desk, Profile},
+};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(super) const LIMIT: u64 = 256 * 1024;
+const WAIT: Duration = Duration::from_secs(15);
+const LOCK: &str = ".chime-writer.lock";
+fn failed(e: io::Error) -> String {
+    format!("无法访问工作区的写入锁。{e}")
+}
+pub fn claim(dir: &Path) -> Result<Option<File>, String> {
+    fs::create_dir_all(dir).map_err(failed)?;
+    let path = dir.join(LOCK);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    if path.symlink_metadata().is_ok_and(|s| !s.is_file()) {
+        return Err("工作区的写入锁无效".into());
+    }
+    let f = opts.open(path).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = f.metadata().map_err(failed)?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.uid() != rustix::process::geteuid().as_raw()
+            || m.mode() & 0o077 != 0
+        {
+            return Err("工作区写入锁必须是本账户独有的普通文件".into());
+        }
+    }
+    match f.try_lock() {
+        Ok(()) => {
+            f.set_len(0).map_err(failed)?;
+            Ok(Some(f))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
+
+/// A CLI commit can briefly own the file while the application is launching.
+pub fn wait_for_owner(dir: &Path) -> Result<File, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(f) = claim(dir)? {
+            return Ok(f);
+        }
+        if start.elapsed() >= WAIT {
+            return Err("工作区正在使用中。请等待命令结束后重新打开。".into());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+pub fn read_input(input: impl Read) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    input
+        .take(LIMIT + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Error::invalid("读取 CLI 请求失败"))?;
+    if buf.len() as u64 > LIMIT {
+        return Err(Error::invalid("单次 CLI 请求不能超过 256 KiB"));
+    }
+    Ok(buf)
+}
+
+fn run(desk: &mut Desk, req: Request, live: bool, local: bool) -> Result<Value, Error> {
+    let has_key = req.request_id.is_some();
+    let mut out = super::execute(desk, req, now_ms())?;
+    out["sync"] = if desk.data().sync == SyncConfig::Off {
+        json!({"state":if desk.data().preferences.paused.is_some() {"paused"}else{"off"}})
+    } else if live {
+        json!({"state":"background"})
+    } else if local || (!has_key && out["audit_id"].is_null()) {
+        json!({"state":"local"})
+    } else {
+        // A network failure must never make a committed write look like a
+        // failed create. The journal is durable before attempting delivery.
+        match bridge::once(desk) {
+            Ok(report) => json!({"state":if report.confirmed {"confirmed"} else {"waiting"},
+                    "sent":report.sent,"received":report.received}),
+            Err(e) => json!({"state":"pending","message":e}),
+        }
+    };
+    out["version"] = json!(desk.data().journal.version());
+    Ok(out)
+}
+
+pub fn submit(profile: &Profile, req: Request, local: bool) -> Result<Value, Error> {
+    req.validate()?;
+    if profile.is_demo() {
+        return Err(Error::invalid("演示工作区不接受外部命令"));
+    }
+    let start = Instant::now();
+    loop {
+        if let Some(_owner) = claim(&profile.dir).map_err(|e| Error::new("workspace", e))? {
+            let mut desk = profile
+                .open(now_ms())
+                .map_err(|e| Error::new("workspace", e))?;
+            return run(&mut desk, req, false, local);
+        }
+        #[cfg(unix)]
+        if let Some(stream) = unix::connect(&profile.dir) {
+            return unix::send(stream, &req);
+        }
+        if start.elapsed() >= WAIT {
+            return Err(Error::new("busy", "工作区正在使用中，请稍后重试"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+pub use unix::Server;
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::{
+        io::Write,
+        net::Shutdown,
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+    };
+    const SOCKET: &str = "channel";
+    const PREFIX: &str = "chime-";
+    const ERR: &str = "未收到桌面端回执。请检查修改记录，或使用原 request_id 重试。";
+    pub(super) fn connect(dir: &Path) -> Option<UnixStream> {
+        let p = dir.join(LOCK);
+        let mut tag = String::new();
+        File::open(&p)
+            .ok()?
+            .take(80)
+            .read_to_string(&mut tag)
+            .ok()?;
+        let key = tag.strip_prefix(PREFIX)?;
+        if key.len() != 24 || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let root = Path::new("/tmp").join(tag);
+        let info = root.symlink_metadata().ok()?;
+        if info.uid() != rustix::process::geteuid().as_raw()
+            || !info.is_dir()
+            || info.mode() & 0o077 != 0
+            || info.uid() != p.symlink_metadata().ok()?.uid()
+        {
+            return None;
+        }
+        UnixStream::connect(root.join(SOCKET)).ok()
+    }
+    pub(super) fn send(mut stream: UnixStream, req: &Request) -> Result<Value, Error> {
+        let send = || -> io::Result<Value> {
+            stream.set_write_timeout(Some(WAIT))?;
+            stream.set_read_timeout(Some(WAIT))?;
+            stream.write_all(&serde_json::to_vec(req)?)?;
+            stream.shutdown(Shutdown::Write)?;
+            Ok(serde_json::from_reader(io::BufReader::new(stream))?)
+        };
+        send().map_err(|_| Error::new("unconfirmed", ERR))
+    }
+    struct Job {
+        req: Request,
+        answer: mpsc::Sender<Value>,
+        expires: Instant,
+    }
+    pub struct Server {
+        jobs: mpsc::Receiver<Job>,
+        closing: Arc<AtomicBool>,
+        root: tempfile::TempDir,
+    }
+    impl Server {
+        pub fn start(mut owner: &File, wake: cpui::Waker) -> io::Result<Self> {
+            // A random private directory keeps the socket within the Unix
+            // path limit, including workspaces nested under long directories.
+            let root = tempfile::Builder::new()
+                .prefix(PREFIX)
+                .rand_bytes(24)
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")?;
+            let socket = UnixListener::bind(root.path().join(SOCKET))?;
+            let closing = Arc::new(AtomicBool::new(false));
+            let done = closing.clone();
+            let (tx, jobs) = mpsc::channel();
+            thread::Builder::new()
+                .name("chime-cli".into())
+                .spawn(move || {
+                    for stream in socket.incoming() {
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(mut stream) = stream else { break };
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let response = match read_input(&stream).and_then(|bytes| {
+                            serde_json::from_slice::<Request>(&bytes)
+                                .map_err(|_| Error::invalid("请求格式不正确"))
+                        }) {
+                            Ok(req) => {
+                                let (answer, rx) = mpsc::channel();
+                                if tx
+                                    .send(Job {
+                                        req,
+                                        answer,
+                                        expires: Instant::now() + WAIT,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                wake.wake();
+                                rx.recv_timeout(WAIT)
+                                    .unwrap_or_else(|_| Error::new("unconfirmed", ERR).json())
+                            }
+                            Err(e) => e.json(),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&response) {
+                            let _ = stream.write_all(&bytes);
+                        }
+                    }
+                })?;
+            let server = Self {
+                jobs,
+                closing,
+                root,
+            };
+            owner.write_all(server.root.path().file_name().unwrap().as_encoded_bytes())?;
+            Ok(server)
+        }
+        pub fn drain(&self, desk: &mut Desk) {
+            for Job {
+                req,
+                answer,
+                expires,
+            } in self.jobs.try_iter()
+            {
+                if Instant::now() < expires {
+                    let result = run(desk, req, true, false).unwrap_or_else(Error::json);
+                    let _ = answer.send(result);
+                }
+            }
+        }
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.closing.store(true, Ordering::Release);
+            let _ = UnixStream::connect(self.root.path().join(SOCKET));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn aliases_to_another_file_cannot_be_truncated_as_a_lock() {
+        for symlink in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("important");
+            fs::write(&target, "leave this intact").unwrap();
+            let lock = root.path().join(LOCK);
+            if symlink {
+                std::os::unix::fs::symlink(&target, lock).unwrap();
+            } else {
+                fs::hard_link(&target, lock).unwrap();
+            }
+            assert!(claim(root.path()).is_err());
+            assert_eq!(fs::read_to_string(target).unwrap(), "leave this intact");
+        }
+    }
+    #[test]
+    fn headless_cli_without_a_display_and_gui_share_one_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::local(root.path().join("subdirectory".repeat(12)));
+        let owner = claim(&profile.dir).unwrap().unwrap();
+        assert!(claim(&profile.dir).unwrap().is_none());
+        let mut desk = profile.open(0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Server::start(
+            &owner,
+            cpui::Waker::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let path = profile.dir.clone();
+        let t = thread::spawn(move || {
+            let req = Request {
+                action: "todo.add".into(),
+                params: json!({"title":"live"}),
+                actor: Some("test".into()),
+                ..Default::default()
+            };
+            submit(&Profile::local(path), req, true).unwrap()
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(desk.data().tasks.todos.is_empty());
+        s.drain(&mut desk);
+        assert_eq!(t.join().unwrap()["ok"], true);
+        assert_eq!(desk.data().tasks.todos[0].title, "live");
+        assert_eq!(desk.data().history()[0].audit.actor, "test");
+        drop(s);
+        drop(owner);
+        assert_eq!(profile.open(0).unwrap().data(), desk.data());
+    }
+}
