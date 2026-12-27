@@ -8,6 +8,16 @@ impl Chime {
         #[cfg(unix)]
         if !demo {
             self.phone_card(ui);
+            ui.card().w_fill().gap(8).p(15).children(|ui| {
+                section(ui, "手机推送  ·  ntfy");
+                ui.text(self.push.status()).font_medium();
+                ui.text(concat!(
+                    "只发送提醒类型和数量。在两台电脑配置相同的 push.json，",
+                    "重启后生效。请在 Chime 或手机网页确认。"
+                ))
+                .text_sm()
+                .muted();
+            });
         }
         self.quick_settings(ui, now);
         self.clipboard_settings(ui);

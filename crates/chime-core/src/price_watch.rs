@@ -97,7 +97,7 @@ impl StockAlertRecord {
 
     /// The two machines normally see different ticks and have different wall
     /// clocks. Their receipts still refer to the same logical notification.
-    pub(crate) fn signal_key(&self, s: &PriceSignal) -> (i64, bool, u16) {
+    pub fn signal_key(&self, s: &PriceSignal) -> (i64, bool, u16) {
         let day = if self.repeat_policy == AlertRepeatPolicy::Once {
             0
         } else {

@@ -185,6 +185,8 @@ impl Chime {
             }
         }
         if let Some(n) = notice {
+            #[cfg(unix)]
+            self.push.prices(self.desk.data(), &n, now);
             let mut popup = true;
             if self.desk.data().preferences.notifications {
                 match platform.notify(market::SYSTEM_ID, &n.title, &n.body) {

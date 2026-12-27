@@ -12,6 +12,8 @@ mod market;
 #[cfg(unix)]
 mod phone;
 mod platform;
+#[cfg(unix)]
+mod push;
 mod quotes;
 mod replica;
 mod sprites;
@@ -94,6 +96,8 @@ struct Chime {
     market: market::Market,
     verre: verre::Monitor,
     #[cfg(unix)]
+    push: push::Push,
+    #[cfg(unix)]
     phone: Option<phone::Phone>,
     #[cfg(unix)]
     cli: Option<agent::ipc::Server>,
@@ -117,6 +121,8 @@ impl Chime {
             bookmarks: ui::bookmarks::View::new(&profile.dir),
             market: market::Market::new(&profile.dir),
             verre: verre::Monitor::default(),
+            #[cfg(unix)]
+            push: push::Push::load(&profile),
             #[cfg(unix)]
             phone: None,
             desk,
@@ -335,19 +341,11 @@ impl Chime {
         }
     }
 
-    fn check_alarms(&mut self, app: &mut AppControl<'_>, now: i64, price_wake: Option<i64>) {
-        let arm = |due: Option<i64>| {
-            if let Some(timer) = &self.timer {
-                timer.arm(due.into_iter().chain(price_wake).min());
-            }
-        };
+    fn check_alarms(&mut self, app: &mut AppControl<'_>, now: i64) -> Option<i64> {
         if self.retry_after > now {
-            arm(Some(self.retry_after));
-            return;
+            return Some(self.retry_after);
         }
-        let Some(platform) = &self.platform else {
-            return;
-        };
+        let platform = self.platform.as_ref()?;
         let due = self
             .background
             .deadline(&self.desk, now)
@@ -361,13 +359,13 @@ impl Chime {
             Err(e) => {
                 self.panel.error(e);
                 self.retry_after = now + 15_000;
-                arm(Some(self.retry_after));
-                return;
+                return Some(self.retry_after);
             }
         };
         self.retry_after = 0;
+        #[cfg(unix)]
+        self.push.reminders(&newly, now);
         let w = self.desk.data();
-        arm(self.background.deadline(&self.desk, now));
         let outstanding: HashSet<_> = w
             .reminders
             .unacknowledged()
@@ -406,6 +404,7 @@ impl Chime {
                 app.open_window(notice(), floating("Chime 提醒", 314., 112.));
             }
         }
+        self.background.deadline(&self.desk, now)
     }
 }
 
@@ -522,7 +521,13 @@ impl App for Chime {
             self.panel.error(e);
         }
         let price_wake = self.check_market(app, now);
-        self.check_alarms(app, now, price_wake);
+        let alarm_wake = self.check_alarms(app, now);
+        let deadlines = alarm_wake.into_iter().chain(price_wake);
+        #[cfg(unix)]
+        let deadlines = deadlines.chain(self.push.tick(self.desk.data(), now, app.waker()));
+        if let Some(timer) = &self.timer {
+            timer.arm(deadlines.min());
+        }
         self.background.publish(&self.desk);
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
