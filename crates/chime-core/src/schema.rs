@@ -319,24 +319,23 @@ impl LocalFileSyncTransport {
 
 impl SyncTransport for LocalFileSyncTransport {
     fn pull(&self) -> io::Result<Option<SyncEnvelope>> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let text = fs::read_to_string(&self.path)?;
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let env: SyncEnvelope = serde_json::from_str(&text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if env.schema_version != SYNC_SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "不支持的共享文件版本",
+            ));
+        }
         Ok(Some(env))
     }
 
     fn push(&self, envelope: &SyncEnvelope) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(envelope)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        crate::local::write_json(&self.path, envelope)
     }
 }

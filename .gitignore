@@ -11,6 +11,17 @@ Thumbs.db
 .idea/
 
 # Local runtime state & private user data (never commit!)
+workspace.json
+.chime-writer.lock
+relay.json
+relay.sqlite3*
+host.lock
+guest.lock
+write.lock
+init.lock
+__pycache__/
+.ruff_cache/
+*.pyc
 sync_state.json
 examples/sync_state.json
 *.json.tmp

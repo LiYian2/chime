@@ -1,6 +1,9 @@
+pub mod local;
 pub mod petdex;
+pub mod reminders;
 pub mod schema;
 pub mod stock;
+pub mod tasks;
 pub mod verre;
 
 pub use petdex::{discover_petdex_packs, PetAction, PetPack, PetdexManifest};

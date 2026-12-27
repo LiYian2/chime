@@ -1,6 +1,6 @@
 [package]
 name = "chime-core"
-description = "Cross-platform sync schema, LWW merge engine, A-share/ETF utilities, and Petdex manifest parser for Chime."
+description = "Local task journal, reminders, storage, and shared data formats for Chime."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,5 @@ authors.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
