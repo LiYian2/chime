@@ -753,3 +753,41 @@ fn bookmark_clicks_from_task_and_home_use_the_local_link_without_automatic_launc
     assert!(p.point("接着干").is_none());
     assert_eq!(serde_json::to_vec(p.app.desk.data()).unwrap(), before);
 }
+
+#[test]
+fn briefings_can_be_read_and_scheduled_without_interrupting_a_price_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::local(dir.path().to_owned());
+    let mut desk = profile.open(now_ms()).unwrap();
+    desk.save(now_ms(), |w, at| {
+        let id = w.tasks.capture("读论文", at)?;
+        w.tasks.set_completed(&id, true, at)?;
+        Ok(())
+    })
+    .unwrap();
+    let app = Chime::new(desk, profile, None);
+    let mut p = PanelTest::new(app, 470., 560., ui::light());
+    p.click("盯盘");
+    p.click("微简报");
+    p.click("14:55");
+    p.click("收盘");
+    assert!(p.labels().contains("读论文"), "{}", p.labels());
+    p.snapshot("recap");
+    let reloaded = Profile::local(dir.path().to_owned())
+        .open(now_ms())
+        .unwrap();
+    assert_eq!(
+        reloaded.data().preferences.brief.focus,
+        briefing::Focus::At1455
+    );
+    p.click("返回盯盘");
+    p.click("添加价位");
+    p.type_in("证券代码", "510300");
+    p.app.panel.show_brief(briefing::Slot::Morning);
+    p.draw();
+    p.click("返回盯盘");
+    p.click("继续编辑");
+    p.type_in("目标价", "3.920");
+    p.click("保存价位");
+    assert_eq!(p.app.desk.data().alerts[0].code, "510300", "{}", p.labels());
+}

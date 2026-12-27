@@ -1,5 +1,9 @@
 //! Exchange-clock digests. Reading one cannot change a rule, initiate a fetch
 //! or acknowledge a pending alert. Only the desktop schedules deliveries.
+mod schedule;
+pub(crate) use schedule::{Focus, Message, Schedule, Settings};
+#[cfg(test)]
+mod tests;
 use crate::exchange::trading_date;
 use crate::{calendar::HOUR, exchange::shanghai, market::Market, workspace::Desk};
 use chime_core::tasks::{Activity, TaskBook};
@@ -9,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Slot {
     Morning,
@@ -228,7 +232,11 @@ pub(crate) fn report(desk: &Desk, market: &Market, slot: Slot, now: i64) -> Resu
             Slot::Focus => desk
                 .quotes
                 .get(&r.market_symbol)
-                .filter(|q| cal.fresh(now, q.at_ms))
+                .filter(|q| {
+                    !w.preferences.market_paused
+                        && !market.missing.contains(&r.market_symbol)
+                        && cal.fresh(now, q.at_ms)
+                })
                 .map(|q| q.price),
             Slot::Close => continue,
         };

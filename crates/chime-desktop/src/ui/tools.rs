@@ -275,6 +275,7 @@ impl Chime {
                             match self.panel.watch.draft_for_code(code) {
                                 Ok(()) => {
                                     self.panel.page = Page::Market;
+                                    self.panel.brief = None;
                                     ui.request_repaint();
                                 }
                                 Err(e) => self.panel.error(e),

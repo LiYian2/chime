@@ -154,6 +154,8 @@ pub struct Preferences {
     pub quick_shortcut: bool,
     #[serde(default)]
     pub market_paused: bool,
+    #[serde(default)]
+    pub brief: crate::briefing::Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<SyncConfig>,
 }
@@ -166,6 +168,7 @@ impl Default for Preferences {
             notifications: false,
             quick_shortcut: false,
             market_paused: false,
+            brief: crate::briefing::Settings::default(),
             paused: None,
         }
     }

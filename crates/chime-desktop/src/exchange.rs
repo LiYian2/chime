@@ -91,6 +91,18 @@ impl Calendar {
         Ok(self)
     }
 
+    /// A partial or missing calendar never counts as a tradable year.
+    pub(crate) fn needs_update(&self, day: NaiveDate) -> Option<i32> {
+        let year = day.year();
+        if !self.years.contains(&year) {
+            Some(year)
+        } else if day.month() == 12 && !self.years.contains(&(year + 1)) {
+            Some(year + 1)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn trading_day(&self, day: NaiveDate) -> bool {
         self.years.contains(&day.year())
             && day.weekday().number_from_monday() <= 5

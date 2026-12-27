@@ -350,6 +350,10 @@ impl Chime {
             self.price_edit(ui, now);
             return;
         }
+        if let Some(slot) = self.panel.brief {
+            self.brief_panel(ui, now, slot);
+            return;
+        }
         let caution = amber(ui);
         let mut paused = self.desk.data().preferences.market_paused;
         let demo = self.profile.is_demo();
@@ -373,6 +377,10 @@ impl Chime {
                 ui.badge(format!("{pending} 档待确认")).warning();
             }
             ui.spacer();
+            if ui.button("微简报").outline().small().clicked() {
+                self.panel.show_brief(crate::briefing::Slot::current(now));
+                ui.request_repaint()
+            }
             if self.panel.watch.hidden.is_some() {
                 if ui.button("继续编辑").outline().small().clicked() {
                     self.panel.watch.draft = self.panel.watch.hidden.take();
@@ -469,7 +477,11 @@ impl Chime {
                         } else if self.market.session.as_ref().is_ok_and(|c| c.open(now)) {
                             format!("约 10 秒更新一次  ·  {role}")
                         } else {
-                            format!("非交易时段仅手动查询  ·  {role}")
+                            if self.desk.data().preferences.brief.morning {
+                                format!("盘前按需补查昨收  ·  {role}")
+                            } else {
+                                format!("非交易时段仅手动查询  ·  {role}")
+                            }
                         };
                         ui.text(detail).text_sm().muted();
                     }

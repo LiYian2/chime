@@ -1,6 +1,7 @@
 mod alarms;
 mod audit;
 pub(crate) mod bookmarks;
+pub(crate) mod brief;
 mod journal;
 pub(crate) mod quick;
 mod settings;
@@ -109,6 +110,7 @@ pub(crate) struct Panel {
     audit: audit::History,
     alarms: alarms::AlarmView,
     watch: watch::View,
+    brief: Option<crate::briefing::Slot>,
     verre: verre::Form,
     error: Option<String>,
     saved: Option<(String, i64)>,
@@ -125,6 +127,7 @@ impl Panel {
     }
     pub(crate) fn show_market(&mut self) {
         self.page = Page::Market;
+        self.brief = None;
         self.watch.interrupt();
     }
     fn result<T>(
@@ -243,6 +246,7 @@ impl Chime {
                 self.panel.alarms.editing(),
                 self.panel.audit.show,
                 self.panel.watch.editing(),
+                self.panel.brief,
             );
             ui.key(key, |ui| {
                 ui.scroll()

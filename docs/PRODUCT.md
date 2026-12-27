@@ -96,7 +96,7 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 
 [cpui-notify](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/notifications.md#L170-L176) 已接入。macOS [发布流程](../.github/workflows/release.yml)使用[打包脚本](../scripts/package-macos.sh)生成带标识和本地签名的应用。默认关闭系统通知，使用应用自己的浮窗。
 
-[官方性能数字](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/performance.md#L3-L45)来自特定设备与窗口，不能直接推导 Chime 的整机功耗。用同一台机器上的发布构建分别测纯托盘、桌宠静置、持续动画、行情与 Verre 同时开启时的常驻内存、CPU、唤醒次数和面板打开延迟。窗口隐藏时停动画，非交易时段停行情请求，关闭的模块不保留轮询。手机暂不押注同一 UI 框架，[该版移动支持仍是实验性](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/README.md#L125-L133)。
+[官方性能数字](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/docs/performance.md#L3-L45)来自特定设备与窗口，不能直接推导 Chime 的整机功耗。用同一台机器上的发布构建分别测纯托盘、桌宠静置、持续动画、行情与 Verre 同时开启时的常驻内存、CPU、唤醒次数和面板打开延迟。窗口隐藏时停动画，非交易时段停止轮询，仅按需补查盘前参考，关闭的模块不保留轮询。手机暂不押注同一 UI 框架，[该版移动支持仍是实验性](https://github.com/DEEIX-AI/cpui/blob/v0.4.3/README.md#L125-L133)。
 
 ### 回归场景
 

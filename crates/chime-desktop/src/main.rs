@@ -94,6 +94,7 @@ struct Chime {
     retry_after: i64,
     background: background::Background,
     market: market::Market,
+    briefs: ui::brief::Briefs,
     verre: verre::Monitor,
     #[cfg(unix)]
     push: push::Push,
@@ -120,6 +121,7 @@ impl Chime {
         Self {
             bookmarks: ui::bookmarks::View::new(&profile.dir),
             market: market::Market::new(&profile.dir),
+            briefs: Default::default(),
             verre: verre::Monitor::default(),
             #[cfg(unix)]
             push: push::Push::load(&profile),
@@ -461,6 +463,8 @@ impl App for Chime {
                 PlatformEvent::NotificationClicked(id) => {
                     if id == market::SYSTEM_ID {
                         self.panel.show_market();
+                    } else if let Some(slot) = briefing::Slot::from_id(&id) {
+                        self.panel.show_brief(slot);
                     } else if id == verre::SYSTEM_ID {
                         self.panel.show_verre();
                     } else {
@@ -520,9 +524,10 @@ impl App for Chime {
         if let Err(e) = self.bookmarks.reconcile(self.desk.data()) {
             self.panel.error(e);
         }
+        let brief_wake = self.check_brief(app, now);
         let price_wake = self.check_market(app, now);
         let alarm_wake = self.check_alarms(app, now);
-        let deadlines = alarm_wake.into_iter().chain(price_wake);
+        let deadlines = alarm_wake.into_iter().chain(price_wake).chain(brief_wake);
         #[cfg(unix)]
         let deadlines = deadlines.chain(self.push.tick(self.desk.data(), now, app.waker()));
         if let Some(timer) = &self.timer {
@@ -538,6 +543,8 @@ impl App for Chime {
             self.notice_ui(ui);
         } else if ui.window() == price_notice() {
             self.price_notice_ui(ui);
+        } else if ui.window() == ui::brief::popup() {
+            self.brief_popup(ui);
         } else if ui.window() == quick_window() {
             self.quick_ui(ui);
         } else {
