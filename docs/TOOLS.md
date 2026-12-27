@@ -11,10 +11,13 @@
 | 平台 | 交给其他应用 |
 | --- | --- |
 | macOS、Windows | 按住「拖出全部」或「拖出所选」按钮，拖到接受文件的应用。 |
-| Ubuntu（X11 / XWayland） | 点「复制全部」或「复制所选」，到文件管理器粘贴。提供 URI 列表及 GNOME 的复制格式。目标应用需支持文件粘贴。 |
+| Ubuntu（X11 / XWayland 窗口） | 按住「拖出全部」或「拖出所选」，在接受文件复制的应用上松手。也可以点「复制全部」或「复制所选」，到文件管理器粘贴。 |
+| Ubuntu（原生 Wayland 窗口） | 可借助 XWayland 的剪贴板桥接复制文件，或从原目录取出。 |
 | 通用 | 文件夹按钮打开原目录。「复制路径」每行一个路径，依赖可用的系统剪贴板。 |
 
-[CPUI 0.4.3 的跨应用拖出](https://docs.rs/cpui/0.4.3/cpui/struct.Ui.html#method.drag_out)只覆盖 macOS 和 Windows。Ubuntu 的文件复制需要保持 Chime 运行到粘贴完成。纯 Wayland 会话缺少 X11 桥接时，仍可打开原目录。
+macOS 和 Windows 使用 [CPUI 的跨应用拖放](https://docs.rs/cpui/0.4.3/cpui/struct.Ui.html#method.drag_out)。Ubuntu 的 X11 窗口使用 Xdnd。拖动期间按 Esc 或回到原窗口再松手会取消。Chime 只在窗口外松手后联系目标窗口，因此移过应用时可能没有悬停预览。目标明确接受复制后才能取得所选文件的 URI。此操作独立于剪贴板。若接收方未在 3 秒内确认，请先检查目标应用，再决定是否重试，避免重复添加。
+
+要求移动文件、预先读取路径或只支持其他格式的应用可能拒收。Ubuntu 的「复制」操作提供 URI 列表及 GNOME 文件复制格式，需要保持 Chime 运行到粘贴完成。纯 Wayland 会话缺少 X11 桥接时，仍可打开原目录。
 
 ## 剪贴板
 
@@ -36,4 +39,11 @@ macOS 使用后台线程检查粘贴板变更计数。Ubuntu 通过 XFixes 观�
 cargo test --locked -p chime-desktop --bin chime-desktop tools
 ```
 
-测试使用临时文件、内存中的剪贴板替身和 CPUI 离屏帧。macOS 额外检查独立的粘贴板条目，未连接系统通用剪贴板。跨应用拖放、桌面桥接和实际目标应用的粘贴行为需要在对应桌面环境验证。
+自动测试使用临时文件、内存中的剪贴板替身和 CPUI 离屏帧。macOS 额外检查独立的粘贴板条目，未连接系统通用剪贴板。Ubuntu 在独立 Xvfb 显示器上另有真实 Xdnd 接收端测试，覆盖选中项、中文与空格、拒绝移动和超时。请只在专属测试显示器执行。
+
+```sh
+xvfb-run -a -s '-screen 0 1280x920x24 -nolisten tcp' \
+  sh -c 'CHIME_DND_TEST_DISPLAY="$DISPLAY" cargo test --locked -p chime-desktop --bin chime-desktop xdnd::tests:: -- --ignored --test-threads=1'
+```
+
+实际接收效果还取决于目标应用和桌面桥接。

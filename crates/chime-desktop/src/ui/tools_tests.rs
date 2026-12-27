@@ -66,6 +66,75 @@ fn dragging_the_handle_exports_only_selected_files() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_drag_copy_and_remove_are_reachable_on_narrow_panels() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = PanelTest::new(demo(), 470., 650., ui::light());
+    for n in 0..12 {
+        let path = dir.path().join(format!("paper {n}.pdf"));
+        std::fs::write(&path, b"synthetic").unwrap();
+        panel.ctx.input.dropped.push(path);
+    }
+    panel.draw();
+    panel.draw();
+    panel.click("选择 paper 0.pdf");
+    let tree = panel.ctx.accessibility();
+    let mut right = 0.;
+    for name in ["拖出所选 1 项", "复制所选 1 项", "复制路径", "移除所选"] {
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        assert!(b.x0 >= right && b.x1 <= 450., "{name} 不可见 {b:?}");
+        right = b.x1;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_drag_stays_local_until_an_explicit_outside_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("夏天 1.txt");
+    std::fs::write(&path, b"kept").unwrap();
+    let mut panel = PanelTest::new(demo(), 470., 550., ui::light());
+    let before = serde_json::to_string(panel.app.desk.data()).unwrap();
+    panel.ctx.input.dropped = vec![path.clone()];
+    panel.draw();
+    panel.draw();
+    assert!(panel.point("复制全部 1 项").is_some());
+    for escape in [true, false] {
+        let (x, y) = panel.point("拖出全部 1 项").expect("Linux 抓手");
+        panel.ctx.input.pointer = Some((x, y));
+        panel.ctx.input.pressed = true;
+        panel.ctx.input.down = true;
+        panel.draw();
+        panel.ctx.input.pointer = Some((x + 20., y + 12.));
+        panel.draw();
+        panel.ctx.input.pointer = Some((650., y + 12.));
+        panel.draw();
+        if escape {
+            panel.ctx.input.keys.push(cpui::Key::Escape);
+            panel.draw();
+        }
+        panel.ctx.input.down = false;
+        panel.ctx.input.released = true;
+        let result = panel.ctx.frame(&mut panel.target, &mut panel.app);
+        assert!(result.clipboard.is_none());
+        panel.draw();
+        assert_eq!(panel.labels().contains("无法拖出"), !escape);
+    }
+    assert_eq!(std::fs::read(path).unwrap(), b"kept");
+    assert_eq!(
+        before,
+        serde_json::to_string(panel.app.desk.data()).unwrap()
+    );
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn clipboard_frames_and_workspace_never_contain_masked_originals() {

@@ -9,6 +9,12 @@ const PICKER: &str = "chime-shelf-files";
 
 impl Chime {
     pub(crate) fn receive_shelf_drop(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(target_os = "linux")]
+        if ui.window() == Window::MAIN {
+            if let Some(result) = self.tools.outgoing.poll() {
+                self.panel.result(ui, result, "目标应用已接收文件");
+            }
+        }
         if ui.window() != Window::MAIN && ui.window() != pet() {
             return;
         }
@@ -86,14 +92,23 @@ impl Chime {
             if shelf.entries.is_empty() {
                 return;
             }
+            #[cfg(target_os = "linux")]
+            let wayland = tools::xdnd::Release::wayland(ui);
+            #[cfg(not(target_os = "linux"))]
+            let wayland = false;
+            if wayland {
+                ui.text("此 Wayland 窗口可用文件复制或打开原目录。")
+                    .text_sm()
+                    .muted();
+            }
             ui.row().items_center().gap(6).w_fill().children(|ui| {
                 let scope = if selected > 0 {
                     format!("所选 {selected} 项")
                 } else {
                     format!("全部 {count} 项")
                 };
-                #[cfg(any(target_os = "macos", windows))]
-                {
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                if !wayland {
                     let handle = ui
                         .button(format!("拖出{scope}"))
                         .icon(IconName::GripVertical)
@@ -103,24 +118,49 @@ impl Chime {
                     if handle.clicked() {
                         self.panel.result(ui, Ok(()), "按住此按钮拖到目标应用");
                     }
-                    let mut missing = false;
-                    ui.drag_out(&handle, || {
-                        let mut paths = shelf.batch();
-                        if paths.iter().any(|path| !path.is_file()) {
-                            missing = true;
-                            paths.clear();
+                    #[cfg(target_os = "linux")]
+                    {
+                        struct Batch(Vec<std::path::PathBuf>);
+                        if ui.drag_source(&handle, || Batch(shelf.batch())) {
+                            ui.set_cursor(CursorIcon::Grabbing);
+                            ui.drag_preview(|ui| {
+                                ui.text(format!("拖出{scope}")).text_sm();
+                            });
                         }
-                        cpui::DragOut::files(paths)
-                    });
-                    if missing {
-                        self.panel.error("有原文件已不可用，请重新选取".into());
+                        if let Some(Batch(paths)) = ui.take_dropped_outside::<Batch>() {
+                            if ui.input().released && ui.window_focused() {
+                                let result = tools::xdnd::Release::from_ui(ui)
+                                    .ok_or_else(|| {
+                                        String::from("当前窗口无法拖出，请复制文件后粘贴")
+                                    })
+                                    .and_then(|at| {
+                                        self.tools.outgoing.start(at, paths, ui.waker())
+                                    });
+                                self.panel.result(ui, result, "已请求目标应用接收文件");
+                            }
+                        }
+                    }
+                    #[cfg(any(target_os = "macos", windows))]
+                    {
+                        let mut missing = false;
+                        ui.drag_out(&handle, || {
+                            let mut paths = shelf.batch();
+                            if paths.iter().any(|path| !path.is_file()) {
+                                missing = true;
+                                paths.clear();
+                            }
+                            cpui::DragOut::files(paths)
+                        });
+                        if missing {
+                            self.panel.error("有原文件已不可用，请重新选取".into());
+                        }
                     }
                 }
                 #[cfg(target_os = "linux")]
                 if ui
                     .button(format!("复制{scope}"))
                     .icon(IconName::Copy)
-                    .primary()
+                    .outline()
                     .small()
                     .clicked()
                 {

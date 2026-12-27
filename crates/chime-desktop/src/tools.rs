@@ -6,6 +6,8 @@ mod monitor;
 mod shelf;
 #[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+pub(crate) mod xdnd;
 
 pub(crate) use monitor::Status;
 #[cfg(target_os = "linux")]
@@ -20,6 +22,8 @@ pub(crate) enum Tab {
 
 #[derive(Default)]
 pub(crate) struct Tools {
+    #[cfg(target_os = "linux")]
+    pub outgoing: xdnd::Outbound,
     pub tab: Tab,
     pub shelf: shelf::Shelf,
     pub clipboard: monitor::Clipboard,
