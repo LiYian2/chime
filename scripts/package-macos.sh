@@ -31,6 +31,7 @@ if [[ ! -f "$binary" || ! -x "$binary" || "$bundle" != *.app ]]; then
 fi
 
 version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+numeric_version=${version%%-*}
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 "$binary" "$contents/MacOS/chime-desktop"
@@ -45,8 +46,8 @@ cat > "$contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>Chime.icns</string>
     <key>CFBundleExecutable</key><string>chime-desktop</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>$version</string>
+    <key>CFBundleShortVersionString</key><string>$numeric_version</string>
+    <key>CFBundleVersion</key><string>$numeric_version</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

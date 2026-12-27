@@ -75,7 +75,7 @@ jobs:
             cp scripts/install-linux.sh crates/chime-desktop/assets/pet.png dist/${{ matrix.artifact }}/
           fi
           cp scripts/chime_relay.py scripts/chime_phone.py examples/push_analysis_alert.py dist/${{ matrix.artifact }}/
-          cp README.md LICENSE dist/${{ matrix.artifact }}/
+          cp README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md dist/${{ matrix.artifact }}/
           cp -R docs mobile dist/${{ matrix.artifact }}/
           tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
 
@@ -85,9 +85,27 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "dist/${{ matrix.artifact }}" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/chime-desktop.exe" "dist/${{ matrix.artifact }}/"
-          Copy-Item "README.md","LICENSE" "dist/${{ matrix.artifact }}/"
+          Copy-Item "README.md","LICENSE","CHANGELOG.md","SECURITY.md","CONTRIBUTING.md" "dist/${{ matrix.artifact }}/"
           Copy-Item -Recurse "docs" "dist/${{ matrix.artifact }}/"
           Compress-Archive -Path "dist/${{ matrix.artifact }}" -DestinationPath "dist/${{ matrix.artifact }}.zip"
+
+      - name: Check packaged version and CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="dist/${{ matrix.artifact }}"
+          case "$RUNNER_OS" in
+            macOS) binary="$package/Chime.app/Contents/MacOS/chime-desktop"
+                   codesign --verify --deep --strict "$package/Chime.app" ;;
+            Linux) binary="$package/chime-desktop" ;;
+            Windows) binary="$package/chime-desktop.exe" ;;
+          esac
+          version=$("$binary" --version)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$version" = "Chime ${GITHUB_REF_NAME#v}"
+          fi
+          "$binary" cli help > "$RUNNER_TEMP/chime-cli-help.json"
+          grep -q 'brief.get' "$RUNNER_TEMP/chime-cli-help.json"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,6 +120,16 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Select release notes
+        id: notes
+        run: |
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if [[ -f "$notes" ]]; then
+            echo "path=$notes" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -117,5 +145,6 @@ jobs:
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: ${{ !steps.notes.outputs.path }}
           files: artifacts/*

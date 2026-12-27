@@ -82,6 +82,9 @@ impl Chime {
                     "本机工作区"
                 },
             );
+            ui.text(concat!("Chime  ", env!("CARGO_PKG_VERSION")))
+                .text_sm()
+                .muted();
             ui.text(self.desk.path().display()).text_sm().selectable();
             ui.text(format!("设备  ·  {}", self.desk.device_id()))
                 .text_sm()

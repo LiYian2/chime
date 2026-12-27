@@ -5,7 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.1.0-beta.1](https://github.com/LiYian2/chime/releases/tag/v0.1.0-beta.1) · 2026-12-27
+
 ### Added
+- Background decoding and cached playback of local Petdex sheets, a character picker, pause controls and a static fallback.
+- Read-only Verre status, explicit disconnection states and alerts for new questions, failures and requests that need attention.
+- A local file shelf, short-lived masked clipboard history, per-device task bookmarks, quick capture and an optional global shortcut.
+- Premarket and end-of-day summaries, optional pre-auction reminders, annual calendar checks and warnings for large gaps or changed price references.
+- Optional count-only ntfy notifications, a shared acknowledgment flow, `brief.get`, `price.refresh`, `--tray` and reproducible process measurements.
 - Independent desktop monitoring of A-share and fund quotes, provider fallback, exchange holidays, per-level price alerts and a read-only `price.quote` CLI action.
 - Cross-device price alert handoff, acknowledgments bound to target revisions, local pause and optional separate notifications on reaching a target.
 - An opt-in browser companion with a loopback gateway for daily tasks, reading progress, reminder changes and price acknowledgments.

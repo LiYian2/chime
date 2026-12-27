@@ -116,3 +116,22 @@ fn concurrent_processes_serialize_writes_and_retry_one_request_only_once() {
         );
     }
 }
+
+#[test]
+fn packaged_version_is_available_without_a_display_or_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chime-desktop"))
+        .arg("--version")
+        .env("CHIME_DATA_DIR", temp.path())
+        .env_remove("CHIME_SYNC_PATH")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        concat!("Chime ", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(temp.path().read_dir().unwrap().next().is_none());
+}
