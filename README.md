@@ -6,7 +6,7 @@
 
 Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com/DEEIX-AI/cpui). It keeps track of where you stopped, what you finished, and when to check back. The current interface is in Simplified Chinese.
 
-[中文使用指南](docs/USAGE.md) · [盯盘与去重](docs/MARKET.md) · [手机访问](docs/MOBILE.md) · [双机同步](docs/SYNC.md) · [Agent CLI](docs/CLI.md) · [产品规划](docs/PRODUCT.md)
+[中文使用指南](docs/USAGE.md) · [盯盘与去重](docs/MARKET.md) · [手机访问](docs/MOBILE.md) · [双机同步](docs/SYNC.md) · [只读研究库](docs/RESEARCH.md) · [Agent CLI](docs/CLI.md) · [产品规划](docs/PRODUCT.md)
 
 [Download the preview](https://github.com/LiYian2/chime/releases/tag/v0.1.0-beta.1) for Apple silicon, x86-64 Linux or x86-64 Windows. macOS and Ubuntu support the full monitoring and phone workflows. Windows includes the pet, tasks and reminders. This preview leaves automatic quotes, phone access, ntfy and clipboard monitoring off the Windows build.
 
@@ -26,6 +26,7 @@ Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com
 - **Collect files.** Drop files from several folders onto the shelf and drag the selection out together. On Ubuntu this uses X11 or XWayland. [Masked clipboard history](docs/TOOLS.md) is opt-in, in memory and local to one session.
 - **Work on two computers.** [Pair macOS and Ubuntu](docs/SYNC.md) over an existing SSH connection or an optional private relay. Each computer stores a full local copy. Pending changes merge when they reconnect.
 - **Watch a price.** Add multiple levels for a mainland Chinese stock or ETF under 盯盘. Each running desktop [checks timestamped quotes independently](docs/MARKET.md). Online peers coordinate alerts and acknowledgments. If both lose contact, both may notify.
+- **Trace a target price.** An optional [private research library](docs/RESEARCH.md) pairs read-only browsers with a Linux host. Compare revisions, open the original report section, and keep an offline copy. This separate service leaves desktop monitoring rules unchanged.
 - **Check in around the close.** Review nearby levels at 09:10 and observed targets and tasks at 15:05 Shanghai time. Add a 14:50 or 14:55 check if needed. Large moves and changes to reference prices flag the target for review.
 - **Continue on a phone.** Enable 手机访问 in Settings and [forward the loopback port](docs/MOBILE.md). The browser companion can add tasks, log progress, reschedule reminders and acknowledge price alerts. Optional [ntfy notifications](docs/PUSH.md) show the category and pending count on a locked phone.
 - **Let a script help.** The [JSON CLI](docs/CLI.md) reads and edits tasks, steps, progress, reminders, HPC plans and price rules. Review changes, including deletions, under 记录 → 修改记录.
