@@ -398,6 +398,20 @@ fn read_only_protocol_counts_only_explicit_completed_root_turns_and_refreshes_af
 #[test]
 #[ignore = "Requires CHIME_VERRE_TEST_BIN pointing to a trusted adapter-free Verre CLI"]
 fn upstream_verre_empty_session_and_disconnect() {
+    with_empty_verre(None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "benchmarks only: start an isolated adapter-free CLI until stdin closes"]
+fn upstream_verre_benchmark() {
+    let dir = std::path::PathBuf::from(std::env::var_os("CHIME_VERRE_FIXTURE").unwrap());
+    assert!(dir.is_absolute() && dir.read_dir().unwrap().next().is_none());
+    with_empty_verre(Some(&dir));
+}
+
+#[cfg(target_os = "macos")]
+fn with_empty_verre(grant: Option<&std::path::Path>) {
     use crate::verre::{auth, Monitor};
     use std::{
         process::{Child, Command, Stdio},
@@ -445,16 +459,27 @@ fn upstream_verre_empty_session_and_disconnect() {
     let (tx, rx) = mpsc::channel();
     client.connect(
         url.trim(),
-        false,
+        grant.is_some(),
         cpui::Waker::new(move || {
             let _ = tx.send(());
         }),
     );
     drop(url);
     rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(!client.poll(chime.path()));
+    let dir = grant.unwrap_or_else(|| chime.path());
+    assert!(!client.poll(dir));
     assert!(client.summary().is_some(), "{}", client.status());
     assert_eq!(client.status(), "运行 0 · 新完成 0");
+    if grant.is_some() {
+        assert!(auth::load(dir).unwrap().is_some());
+        drop(client);
+        println!("Local Verre fixture ready");
+        std::io::stdout().flush().unwrap();
+        assert_eq!(std::io::stdin().read(&mut [0u8; 1]).unwrap(), 0);
+        auth::forget(dir).unwrap();
+        assert!(peer.0.try_wait().unwrap().is_none());
+        return;
+    }
     assert!(auth::load(chime.path()).unwrap().is_none());
     drop(peer);
     rx.recv_timeout(Duration::from_secs(8)).unwrap();
