@@ -17,7 +17,7 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 
 | 场景 | Swift 版 Marionette 参考 | 当前 Chime |
 | --- | --- | --- |
-| 桌宠、主面板 | 单击开关面板、菜单栏入口、动画、拖放 | [点桌宠打开面板](../crates/chime-desktop/src/main.rs)，支持拖动、穿透和[菜单栏或托盘](../crates/chime-desktop/src/platform.rs)。使用静态图，支持发现角色包 |
+| 桌宠、主面板 | 单击开关面板、菜单栏入口、动画、拖放 | [点桌宠打开面板](../crates/chime-desktop/src/main.rs)，支持拖动、穿透和[菜单栏或托盘](../crates/chime-desktop/src/platform.rs)，可以[切换与暂停本机角色](PETS.md) |
 | 待办、提醒 | 步骤备注、模板、提醒时间、截止时间、延后 | [任务与逐日历史](../crates/chime-core/src/tasks.rs)、[单次提醒与 HPC](../crates/chime-core/src/reminders.rs)、[本机自动保存](../crates/chime-core/src/local.rs) |
 | Verre | 只读查询最近 50 条非归档、非内部线程，按状态变化提示 | 已有[摘要类型](../crates/chime-core/src/verre.rs)，采集和状态展示待接入 |
 | 盯盘 | 有行情主备源、交易时段、接近与到价判断、通知、可选待办 | [双源行情](../crates/chime-desktop/src/quotes.rs)、[交易日历](CALENDAR.md)、[多档判断](../crates/chime-core/src/price_watch.rs)、[双机提醒与接手](MARKET.md) |

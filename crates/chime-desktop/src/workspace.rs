@@ -133,6 +133,10 @@ pub struct Workspace {
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub show_pet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pet_pack: Option<String>,
+    #[serde(default)]
+    pub pet_paused: bool,
     pub notifications: bool,
     #[serde(default)]
     pub quick_shortcut: bool,
@@ -145,6 +149,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             show_pet: true,
+            pet_pack: None,
+            pet_paused: false,
             notifications: false,
             quick_shortcut: false,
             market_paused: false,

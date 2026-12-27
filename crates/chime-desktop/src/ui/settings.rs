@@ -1,6 +1,4 @@
 use super::*;
-use crate::workspace::home;
-use chime_core::discover_petdex_packs;
 
 impl Chime {
     pub(super) fn settings_ui(&mut self, ui: &mut Ui<'_>, now: i64) {
@@ -33,23 +31,7 @@ impl Chime {
             })
             .text_sm()
             .muted();
-            if ui.button("查看本机角色包").outline().small().clicked() {
-                self.panel.packs = Some(
-                    home()
-                        .map(|h| {
-                            discover_petdex_packs(&[h.join(".petdex/pets"), h.join(".codex/pets")])
-                        })
-                        .unwrap_or_default(),
-                );
-            }
-            if let Some(packs) = &self.panel.packs {
-                ui.text(format!("找到 {} 个角色包，当前使用静态形象。", packs.len()))
-                    .muted()
-                    .text_sm();
-                for pack in packs {
-                    ui.text(&pack.display_name).text_sm();
-                }
-            }
+            self.pet_picker(ui, now);
         });
         ui.card().w_fill().gap(10).p(15).children(|ui| {
             section(ui, "提醒方式");
@@ -111,6 +93,80 @@ impl Chime {
         });
         if ui.button("退出 Chime").outline().w_fill().clicked() {
             ui.quit();
+        }
+    }
+
+    fn pet_picker(&mut self, ui: &mut Ui<'_>, now: i64) {
+        if let Some(packs) = self.sprites.take_catalog() {
+            self.panel.packs = Some(packs);
+        }
+        let prefs = &self.desk.data().preferences;
+        let mut selected = prefs.pet_pack.clone();
+        let mut paused = prefs.pet_paused;
+        ui.row().items_center().w_fill().gap(8).children(|ui| {
+            ui.text("本机角色").font_semibold();
+            ui.spacer();
+            if selected.is_some() && ui.button("使用静态图").small().outline().clicked() {
+                selected = None;
+            }
+            let loading = self.sprites.loading();
+            let refresh = ui
+                .button("刷新角色")
+                .small()
+                .outline()
+                .disabled(loading)
+                .clicked();
+            if refresh || (self.panel.packs.is_none() && !loading) {
+                self.sprites.refresh();
+                ui.waker().wake();
+            }
+        });
+        if let Some(packs) = &self.panel.packs {
+            if packs.is_empty() {
+                ui.text("未找到角色包。安装 Petdex 或 Codex 角色后可刷新。")
+                    .muted()
+                    .text_sm();
+            }
+            for pack in packs {
+                ui.key(&pack.id, |ui| {
+                    ui.row().items_center().gap(8).children(|ui| {
+                        let current = selected.as_ref() == Some(&pack.id);
+                        if ui
+                            .button(&pack.display_name)
+                            .small()
+                            .outline()
+                            .disabled(current)
+                            .clicked()
+                        {
+                            selected = Some(pack.id.clone());
+                        }
+                        if current {
+                            ui.badge("已选");
+                        }
+                    });
+                });
+            }
+        }
+        if self.sprites.loading() {
+            ui.text("正在读取本机角色…").muted().text_sm();
+        } else if let Some(reason) = self.sprites.error() {
+            let danger = ui.theme().danger;
+            ui.text(format!("{reason}，暂用静态图。"))
+                .text_sm()
+                .text_color(danger);
+        } else if selected.is_some() && !prefs.show_pet {
+            ui.text("显示桌宠后加载所选角色。").muted().text_sm();
+        }
+        if selected.is_some() {
+            ui.switch(&mut paused, "暂停动画");
+        }
+        if selected != prefs.pet_pack || paused != prefs.pet_paused {
+            let result = self.desk.save(now, |w, _| {
+                w.preferences.pet_pack = selected;
+                w.preferences.pet_paused = paused;
+                Ok(())
+            });
+            self.panel.result(ui, result, "本机角色偏好已保存");
         }
     }
 

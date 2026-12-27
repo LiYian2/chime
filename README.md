@@ -71,7 +71,7 @@ The workspace contains plain JSON. Each new workspace gets a stable UUID. Keep t
 | --- | --- |
 | `CHIME_DATA_DIR` or `--data-dir PATH` | Use a separate local directory. The command-line argument takes precedence. |
 | `CHIME_DEVICE_ID` | Choose an ID when creating a new workspace. Existing IDs are preserved. |
-| `CHIME_PET_PNG` | Load a local transparent PNG in place of the bundled static cat. Settings can list Petdex manifests. |
+| `CHIME_PET_PNG` | Replace the static cat with your transparent PNG. Choose, pause or switch an animated [local Petdex pack](docs/PETS.md) in Settings. |
 | `CHIME_ACTOR` | Default CLI actor. A name supplied with the request takes precedence. |
 | `CHIME_SYNC_PATH` | Enable explicit [v1 file exchange](docs/SYNC_SCHEMA.md) in Settings for tasks, steps and price rules. This legacy file omits progress entries, reminders and preferences. |
 

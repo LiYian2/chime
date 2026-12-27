@@ -12,6 +12,7 @@ mod phone;
 mod platform;
 mod quotes;
 mod replica;
+mod sprites;
 mod ssh_link;
 mod timer;
 mod ui;
@@ -73,6 +74,7 @@ struct Chime {
     panel: Panel,
     quick: Quick,
     bitmap: Bitmap,
+    sprites: sprites::Companion,
     pet_position: Option<(f32, f32)>,
     through: bool,
     instance: Option<SingleInstance>,
@@ -112,6 +114,7 @@ impl Chime {
             profile,
             instance,
             bitmap,
+            sprites: sprites::Companion::new(workspace::home()),
             pending,
             pet_position: None,
             through: false,
@@ -144,6 +147,8 @@ impl Chime {
     }
 
     fn pet_ui(&mut self, ui: &mut Ui<'_>) {
+        use chime_core::{tasks::Activity, PetAction};
+        let before = self.pet_position;
         ui.set_click_through(self.through);
         if self.pet_position.is_none() {
             if let Some(screen) = ui.window_monitor() {
@@ -165,6 +170,24 @@ impl Chime {
         let due = w.reminders.unacknowledged().len();
         let now = now_ms();
         let price = w.alerts.iter().filter(|a| a.outstanding(now)).count();
+        let dx = before.zip(self.pet_position).map_or(0., |(a, b)| b.0 - a.0);
+        let paused = w.preferences.pet_paused;
+        let recent = w
+            .tasks
+            .entries
+            .last()
+            .filter(|e| (0..3000).contains(&now.saturating_sub(e.stamp.at_ms)))
+            .map(|e| &e.kind);
+        let action = match recent {
+            _ if dx > 0.5 => PetAction::RunRight,
+            _ if dx < -0.5 => PetAction::RunLeft,
+            _ if due > 0 => PetAction::AlertTodo,
+            _ if price > 0 => PetAction::AlertStock,
+            Some(Activity::TodoCompleted(true) | Activity::StepCompleted(true)) => PetAction::Happy,
+            Some(Activity::Progress(p)) if !p.question.is_empty() => PetAction::Waiting,
+            Some(_) => PetAction::Review,
+            None => PetAction::Idle,
+        };
         let title = if due > 0 {
             format!("{due} 条提醒")
         } else if price > 0 {
@@ -205,8 +228,22 @@ impl Chime {
                     .items_center()
                     .w_fill()
                     .children_with_response(|ui| {
-                        ui.image(&self.bitmap).size(128, 128).alt("打开 Chime");
+                        if let Some((image, next)) =
+                            self.sprites.frame(ui.elapsed(), action, paused)
+                        {
+                            if let Some(delay) = next {
+                                ui.request_repaint_after(delay);
+                            }
+                            ui.image(image)
+                                .size(128. * 192. / 208., 128)
+                                .alt("打开 Chime");
+                        } else {
+                            ui.image(&self.bitmap).size(128, 128).alt("打开 Chime");
+                        }
                     });
+                if !paused && self.sprites.hover(hit.hovered()) {
+                    ui.request_repaint();
+                }
                 if hit.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
                 }
@@ -414,7 +451,18 @@ impl App for Chime {
             self.through = false;
         }
         let visible = self.desk.data().preferences.show_pet || (!panel_open && !tray);
-        match (visible, app.windows().contains(&pet())) {
+        let open = app.windows().contains(&pet());
+        let on_screen =
+            visible && (!open || app.is_window_visible(pet()) && !app.is_window_minimized(pet()));
+        let selected = self
+            .desk
+            .data()
+            .preferences
+            .pet_pack
+            .as_deref()
+            .filter(|_| on_screen);
+        self.sprites.tick(selected, app.waker());
+        match (visible, open) {
             (true, false) => {
                 let mut options = floating("Chime 桌宠", PET_W, PET_H);
                 if let Some((x, y)) = self.pet_position {
