@@ -30,6 +30,7 @@ enum Update {
 }
 
 struct Worker {
+    port: u16,
     link: Arc<wire::Link>,
     stop: Sender<()>,
     updates: Receiver<Update>,
@@ -44,6 +45,7 @@ impl Drop for Worker {
 
 impl Worker {
     fn start(mut access: Access, remember: bool, wake: Waker) -> std::io::Result<Self> {
+        let port = access.port();
         let link = Arc::new(wire::Link::default());
         let socket = link.clone();
         let (stop, cancel) = mpsc::channel();
@@ -93,6 +95,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            port,
             link,
             stop,
             updates,
@@ -203,6 +206,12 @@ impl Monitor {
 
     pub fn enabled(&self) -> bool {
         !matches!(self.state, Status::Off)
+    }
+
+    /// Bookmarks can reuse the verified loopback port, never the session.
+    pub fn online_port(&self) -> Option<u16> {
+        self.summary()?;
+        Some(self.worker.as_ref()?.port)
     }
 
     pub fn summary(&self) -> Option<&VerreStatusSummary> {

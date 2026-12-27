@@ -1,5 +1,6 @@
 mod agent;
 mod background;
+mod bookmarks;
 mod bridge;
 mod calendar;
 mod commands;
@@ -76,6 +77,7 @@ struct Chime {
     panel: Panel,
     quick: Quick,
     tools: tools::Tools,
+    bookmarks: ui::bookmarks::View,
     bitmap: Bitmap,
     sprites: sprites::Companion,
     pet_position: Option<(f32, f32)>,
@@ -111,6 +113,7 @@ impl Chime {
             .map(|o| o.id.clone())
             .collect();
         Self {
+            bookmarks: ui::bookmarks::View::new(&profile.dir),
             market: market::Market::new(&profile.dir),
             verre: verre::Monitor::default(),
             #[cfg(unix)]
@@ -513,6 +516,9 @@ impl App for Chime {
             if let Some(server) = &self.cli {
                 server.drain(&mut self.desk, &self.market);
             }
+        }
+        if let Err(e) = self.bookmarks.reconcile(self.desk.data()) {
+            self.panel.error(e);
         }
         let price_wake = self.check_market(app, now);
         self.check_alarms(app, now, price_wake);

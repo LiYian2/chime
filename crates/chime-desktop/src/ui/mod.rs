@@ -1,5 +1,6 @@
 mod alarms;
 mod audit;
+pub(crate) mod bookmarks;
 mod journal;
 pub(crate) mod quick;
 mod settings;

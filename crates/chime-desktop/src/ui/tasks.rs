@@ -204,6 +204,8 @@ impl Chime {
         let theme = ui.theme();
         let w = self.desk.data();
         if let Some(t) = w.continue_task() {
+            let id = t.id.clone();
+            let mut launch = false;
             let resume = w.tasks.resume(&t.id);
             let questions = w.tasks.open_questions(&t.id);
             let bg = mint(ui);
@@ -253,7 +255,17 @@ impl Chime {
                             ui.text(format!("{done} / {total} 步")).text_sm().muted();
                         }
                         ui.spacer();
-                        if ui
+                        if self.bookmarks.has(&t.id) {
+                            if ui.button("看待办").outline().small().clicked() {
+                                self.panel.open_task(&t.id);
+                            }
+                            launch = ui
+                                .button("接着干")
+                                .icon(IconName::Bookmark)
+                                .primary()
+                                .small()
+                                .clicked();
+                        } else if ui
                             .button("继续")
                             .icon_end(IconName::ArrowRight)
                             .primary()
@@ -264,8 +276,10 @@ impl Chime {
                         }
                     });
                 });
-            if clicked(ui, hit) {
-                self.panel.open_task(&t.id)
+            if launch {
+                self.open_bookmark(ui, &id);
+            } else if clicked(ui, hit) {
+                self.panel.open_task(&id)
             }
         }
 
@@ -485,6 +499,7 @@ impl Chime {
                 }
             }
         });
+        self.bookmark_row(ui, &t.id);
         let book = &self.desk.data().tasks;
         let latest = book.resume(&t.id);
         let bg = mint(ui);

@@ -716,3 +716,40 @@ fn watch_draft_survives_an_alert_and_its_save_is_reachable_on_small_screens() {
 
 #[path = "ui/tools_tests.rs"]
 mod tools_tests;
+
+#[test]
+fn bookmark_clicks_from_task_and_home_use_the_local_link_without_automatic_launch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    let mut app = demo();
+    let before = serde_json::to_vec(app.desk.data()).unwrap();
+    app.bookmarks.launch = |request| {
+        assert_eq!(
+            request.args.last().unwrap(),
+            "https://arxiv.org/abs/2401.12345v2"
+        );
+        OPENED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+    let mut p = PanelTest::new(app, 470., 690., ui::light());
+    assert!(p.point("接着干").is_none());
+    p.click("继续");
+    p.click("添加书签");
+    p.type_in("书签地址", "arXiv:2401.12345v2");
+    p.snapshot("bookmark-edit");
+    p.click("保存书签");
+    assert_eq!(OPENED.load(Ordering::Relaxed), 0);
+    p.click("接着干");
+    assert_eq!(OPENED.load(Ordering::Relaxed), 1);
+    p.click("全部待办");
+    p.snapshot("bookmark-home");
+    p.click("接着干");
+    assert_eq!(OPENED.load(Ordering::Relaxed), 2);
+    p.click("看待办");
+    p.click("修改书签");
+    p.click("移除书签");
+    assert!(p.point("接着干").is_none());
+    p.click("全部待办");
+    assert!(p.point("接着干").is_none());
+    assert_eq!(serde_json::to_vec(p.app.desk.data()).unwrap(), before);
+}

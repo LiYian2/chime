@@ -277,7 +277,9 @@ fn background_reconnects_with_the_exchanged_session_and_forgetting_stops_it() {
     drop_first.send(()).unwrap();
     wait_for(false);
     wait_for(true);
+    assert_eq!(monitor.online_port(), Some(port));
     monitor.disconnect(path);
+    assert_eq!(monitor.online_port(), None);
     assert!(!monitor.enabled());
     assert!(auth::load(path).unwrap().is_none());
     server.join().unwrap();
