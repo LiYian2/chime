@@ -22,7 +22,7 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 | Verre | 只读查询最近 50 条非归档、非内部线程，按状态变化提示 | 已有[摘要类型](../crates/chime-core/src/verre.rs)，采集和状态展示待接入 |
 | 盯盘 | 有行情主备源、交易时段、接近与到价判断、通知、可选待办 | [双源行情](../crates/chime-desktop/src/quotes.rs)、[交易日历](CALENDAR.md)、[多档判断](../crates/chime-core/src/price_watch.rs)、[双机提醒与接手](MARKET.md) |
 | 手机 | 桌面应用 | [浏览器端](MOBILE.md)可看今日、加待办、补进度、改提醒、看价位和确认 |
-| 暂存、剪贴板 | 多次收集、逐项拖出、文本历史、打码预览与复制原文 | 待接入 |
+| 暂存、剪贴板 | 多次收集、逐项拖出、文本历史、打码预览与复制原文 | [本机工具](TOOLS.md)支持跨目录暂存、批量交付、内存中的打码历史与复制原文 |
 | 跨设备 | 本机文件 | [通过 SSH 直连或独立中转](SYNC.md)交换待办、步骤、问答、提醒、模板和价位规则。支持离线合并和[修改历史](CLI.md) |
 
 旧版关键代码在同级项目 `MarionetteDeskPet/Sources/Marionette/` 下的 `AppState.swift`、`Pet/PetWindowController.swift`、`Services/VerreMonitorService.swift`、`Services/StockQuoteService.swift` 和 `Views/ShelfPanelView.swift`。Swift 版对照来自源码核查。Chime 已在 macOS 和 Ubuntu 上验证跨机离线重连、提醒接手、公开行情查询及桌面与 CLI 同时读写。手机交互已用浏览器的移动视口测试，仍需真机验证。

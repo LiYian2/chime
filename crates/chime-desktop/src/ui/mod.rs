@@ -5,6 +5,7 @@ pub(crate) mod quick;
 mod settings;
 mod sync;
 mod tasks;
+mod tools;
 mod watch;
 
 use crate::{
@@ -93,6 +94,7 @@ enum Page {
     Journal,
     Alarms,
     Market,
+    Tools,
     Settings,
 }
 
@@ -198,6 +200,7 @@ impl Chime {
                             group.item(Page::Journal, "记录").icon(IconName::History);
                             group.item(Page::Alarms, "提醒").icon(IconName::Bell);
                             group.item(Page::Market, "盯盘").icon(IconName::Wallet);
+                            group.item(Page::Tools, "工具").icon(IconName::Folder);
                             group.item(Page::Settings, "设置").icon(IconName::Settings);
                         });
                 });
@@ -246,6 +249,7 @@ impl Chime {
                         Page::Journal => self.journal_ui(ui, now),
                         Page::Alarms => self.alarms_ui(ui, now),
                         Page::Market => self.market_ui(ui, now),
+                        Page::Tools => self.tools_ui(ui),
                         Page::Settings => self.settings_ui(ui, now),
                     });
             });

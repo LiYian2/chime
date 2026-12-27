@@ -15,6 +15,7 @@ mod replica;
 mod sprites;
 mod ssh_link;
 mod timer;
+mod tools;
 mod ui;
 mod workspace;
 
@@ -73,6 +74,7 @@ struct Chime {
     profile: Profile,
     panel: Panel,
     quick: Quick,
+    tools: tools::Tools,
     bitmap: Bitmap,
     sprites: sprites::Companion,
     pet_position: Option<(f32, f32)>,
@@ -129,6 +131,7 @@ impl Chime {
             owner: None,
             panel: Panel::default(),
             quick: Quick::default(),
+            tools: tools::Tools::default(),
         }
     }
 
@@ -188,7 +191,9 @@ impl Chime {
             Some(_) => PetAction::Review,
             None => PetAction::Idle,
         };
-        let title = if due > 0 {
+        let title = if ui.files_hovering() {
+            "松手暂存".into()
+        } else if due > 0 {
             format!("{due} 条提醒")
         } else if price > 0 {
             format!("{price} 条价位")
@@ -493,6 +498,7 @@ impl App for Chime {
         self.background.publish(&self.desk);
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.receive_shelf_drop(ui);
         if ui.window() == pet() {
             self.pet_ui(ui);
         } else if ui.window() == notice() {

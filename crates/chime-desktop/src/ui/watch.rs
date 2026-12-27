@@ -19,6 +19,17 @@ pub(super) struct View {
     deleting: Option<Rule>,
 }
 impl View {
+    pub(super) fn draft_for_code(&mut self, code: &str) -> Result<(), String> {
+        if self.draft.is_some() || self.hidden.is_some() {
+            return Err("盯盘里有未保存的草稿，请先处理".into());
+        }
+        self.deleting = None;
+        self.draft = Some(Form {
+            code: code.into(),
+            ..Form::new(None)
+        });
+        Ok(())
+    }
     pub(super) fn editing(&self) -> bool {
         self.draft.is_some()
     }

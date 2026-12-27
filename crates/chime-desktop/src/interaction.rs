@@ -713,3 +713,6 @@ fn watch_draft_survives_an_alert_and_its_save_is_reachable_on_small_screens() {
     assert_eq!(p.app.desk.data().alerts.len(), 2, "{}", p.labels());
     assert_eq!(p.app.desk.data().alerts[1].target_price, 2.05);
 }
+
+#[path = "ui/tools_tests.rs"]
+mod tools_tests;

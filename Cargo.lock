@@ -519,11 +519,15 @@ dependencies = [
  "cpui-notify",
  "encoding_rs",
  "image-webp",
+ "objc2 0.5.3",
+ "objc2-app-kit",
+ "objc2-foundation 0.2.2",
  "rustix 1.1.7",
  "serde",
  "serde_json",
  "tempfile",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]
