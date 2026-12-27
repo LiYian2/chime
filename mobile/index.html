@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7f2">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#131d1b">
+  <meta name="referrer" content="same-origin">
+  <title>Chime · 随手记</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-tasks" viewBox="0 0 24 24">
+      <rect x="4" y="4" width="16" height="17" rx="4"/><path d="M8 2v4m8-4v4M4 9h16M9 15l2 2 4-4"/>
+    </symbol>
+    <symbol id="i-reminders" viewBox="0 0 24 24">
+      <path d="M12 2v2a6 6 0 0 0-6 6v1q0 3-2.6 6Q3 18 5 18h14q2 0 1.6-1Q18 14 18 11v-1a6 6 0 0 0-6-6M10 21q2 2 4 0"/>
+    </symbol>
+    <symbol id="i-prices" viewBox="0 0 24 24">
+      <path d="M3 5v13a2 2 0 0 0 2 2h16M6 14l4-5 4 4 6-8m-5 0h5v5"/>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M4 10a8.2 8.2 0 0 1 14-4l2 3m0-5v5h-5m5 5a8.2 8.2 0 0 1-14 4l-2-3m0 5v-5h5"/>
+    </symbol>
+    <symbol id="i-exit" viewBox="0 0 24 24">
+      <path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h11m-4-4 4 4-4 4"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24">
+      <path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6m-10 2 1-4 7-7a2 2 0 0 1 3 3l-7 7-4 1Z"/>
+    </symbol>
+  </svg>
+  <noscript>请开启 JavaScript 以连接 Chime。</noscript>
+  <main>
+    <section id="pair" aria-labelledby="pair-title">
+      <div class="pair-card">
+        <img src="/icon.svg" alt="" width="88" height="88">
+        <div class="wordmark">Chime</div>
+        <h1 id="pair-title">连接桌面工作区</h1>
+        <p class="muted">随手记下进度，改个提醒，或确认一条价位消息。</p>
+        <form id="login" method="post" autocomplete="off">
+          <label for="token">连接码</label>
+          <input type="password" id="token" placeholder="粘贴桌面端生成的连接码" required
+                 autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
+          <p id="login-message" class="error" role="alert" hidden></p>
+          <button type="submit" class="primary"><span>连接</span><svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+        </form>
+        <p class="small muted">连接码只在当前标签页保留，断开连接后清除。</p>
+      </div>
+    </section>
+
+    <section id="desk" hidden aria-labelledby="screen">
+      <header>
+        <img src="/icon.svg" alt="" width="42" height="42">
+        <div class="identity">
+          <div class="wordmark">Chime</div>
+          <p id="updated" class="small muted" role="status"></p>
+        </div>
+        <button id="refresh" class="icon-button" type="button" aria-label="刷新" title="刷新">
+          <svg aria-hidden="true"><use href="#i-refresh"/></svg>
+        </button>
+        <button id="disconnect" class="icon-button" type="button" aria-label="断开连接" title="断开连接">
+          <svg aria-hidden="true"><use href="#i-exit"/></svg>
+        </button>
+      </header>
+      <div class="headline">
+        <div>
+          <p id="date" class="muted"></p>
+          <h1 id="screen" tabindex="-1"></h1>
+        </div>
+        <button id="create" class="primary" type="button">
+          <svg aria-hidden="true"><use href="#i-plus"/></svg><span>新建</span>
+        </button>
+      </div>
+      <p id="sync-note" class="small muted" hidden></p>
+      <section id="problem" class="warning" hidden aria-live="polite">
+        <p></p><button id="retry" class="quiet" type="button">重新加载</button>
+      </section>
+      <div id="items"></div>
+      <nav aria-label="工作区">
+        <button data-page="tasks" type="button">
+          <svg aria-hidden="true"><use href="#i-tasks"/></svg>今天
+        </button>
+        <button data-page="reminders" type="button">
+          <svg aria-hidden="true"><use href="#i-reminders"/></svg>提醒<small hidden></small>
+        </button>
+        <button data-page="prices" type="button">
+          <svg aria-hidden="true"><use href="#i-prices"/></svg>价位<small hidden></small>
+        </button>
+      </nav>
+      <p id="notice" role="status" hidden></p>
+    </section>
+  </main>
+
+  <dialog aria-labelledby="editor-label" id="editor">
+    <form method="post" autocomplete="off">
+      <header>
+        <h2 id="editor-label"></h2>
+        <button type="button" class="icon-button" id="close" aria-label="取消">
+          <svg aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </header>
+      <div id="details"></div>
+      <div id="fields"></div>
+      <p id="editor-message" class="error" role="alert" hidden></p>
+      <button type="submit" class="primary"></button>
+    </form>
+  </dialog>
+</body>
+</html>

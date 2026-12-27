@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  <title>Chime</title>
+  <path fill="#17695c" d="M0 0h128v128H0z"/>
+  <g stroke="#123f39" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <path fill="#fff3d8" d="M24 63q-4-25 1-29c5-4 16 1 26 11q13-4 26 0c10-10 21-15 26-11q5 4 1 29c12 23-4 35-40 35S12 86 24 63Z"/>
+    <path fill="#f4a985" stroke="none" d="M28 53q-1-13 1-13t11 8m60 5q1-13-1-13t-11 8"/>
+    <path fill="#83d1af" d="M30 55q4-28 34-28t34 28"/>
+    <path fill="#f5cb72" d="M64 27q-11 2-17-10 11-2 17 10 7-13 18-8-5 9-18 8Z"/>
+    <path fill="#8bd7b5" d="M26 52q38-9 76 0c7 1 6 13-2 12q-36-8-72 0C20 65 19 53 26 52Z"/>
+    <path fill="none" stroke="#c7f6de" d="m35 56 13-2m25-20 5 6"/>
+    <path fill="none" stroke="#ed9975" stroke-width="5" d="M34 82h6m48 0h6"/>
+    <path fill="none" stroke-width="5.5" d="M45 73v3m38-3v3"/>
+    <path fill="#123f39" d="m62 79 2 1 2-1"/>
+    <path fill="none" stroke-width="2.5" d="M58 82q2 4 6 0 4 4 6 0"/>
+    <path fill="#80ceae" d="M40 95q24 7 48 0c6-2 8 6 2 8q-26 8-52 0c-6-2-4-10 2-8Z"/>
+    <circle cx="64" cy="105" r="8" fill="#f9c060"/>
+    <path d="M62 104h4m-2 0v6" stroke-width="2"/>
+  </g>
+</svg>
