@@ -79,6 +79,7 @@ struct Chime {
     profile: Profile,
     panel: Panel,
     quick: Quick,
+    tray_start: bool,
     tools: tools::Tools,
     bookmarks: ui::bookmarks::View,
     bitmap: Bitmap,
@@ -146,6 +147,7 @@ impl Chime {
             owner: None,
             panel: Panel::default(),
             quick: Quick::default(),
+            tray_start: false,
             tools: tools::Tools::default(),
         }
     }
@@ -434,7 +436,11 @@ impl App for Chime {
         let platform = self.platform.as_ref().unwrap();
         let tray = platform.tray_available();
         let events = platform.events();
-        let mut show = app.reopened();
+        let from_tray = std::mem::take(&mut self.tray_start);
+        if from_tray {
+            app.close_window(Window::MAIN)
+        }
+        let mut show = !from_tray && app.reopened();
         let mut activation = None;
         self.quick.update(
             app,
@@ -478,7 +484,7 @@ impl App for Chime {
             app.open_window(Window::MAIN, panel_options());
             app.focus_window_with_token(Window::MAIN, activation.as_deref());
         }
-        let panel_open = show || app.windows().contains(&Window::MAIN);
+        let panel_open = show || (!from_tray && app.windows().contains(&Window::MAIN));
         if !panel_open && !tray {
             self.through = false;
         }
@@ -569,7 +575,8 @@ impl App for StartupError {
 }
 fn launch() -> Result<Option<Chime>, String> {
     let profile = Profile::load()?;
-    let quick = std::env::args_os().skip(1).any(|s| s == "--quick");
+    let start = commands::Start::parse(std::env::args_os().skip(1));
+    let quick = start == commands::Start::Quick;
     let Some(instance) = platform::acquire_instance(&profile.dir, quick)? else {
         return Ok(None);
     };
@@ -577,6 +584,7 @@ fn launch() -> Result<Option<Chime>, String> {
     let desk = profile.open(now_ms())?;
     let mut app = Chime::new(desk, profile, Some(instance));
     app.quick.launch = quick;
+    app.tray_start = start == commands::Start::Tray;
     app.owner = Some(owner);
     Ok(Some(app))
 }
@@ -592,7 +600,7 @@ fn main() -> Result<(), cpui::Error> {
     match launch() {
         Ok(Some(app)) => cpui::run(
             panel_options()
-                .visible(!app.quick.launch)
+                .visible(!app.quick.launch && !app.tray_start)
                 .icon(default_pet()),
             app,
         ),

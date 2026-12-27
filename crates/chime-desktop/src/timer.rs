@@ -2,6 +2,7 @@
 use crate::calendar::now_ms;
 use cpui::Waker;
 use std::{
+    cell::Cell,
     io,
     sync::mpsc::{self, RecvTimeoutError, Sender},
     thread,
@@ -14,7 +15,10 @@ fn delay(due: i64, now: i64) -> Duration {
     Duration::from_millis(due.saturating_sub(now).clamp(0, 30_000) as u64)
 }
 
-pub struct Timer(Sender<Option<i64>>);
+pub struct Timer {
+    commands: Sender<Option<i64>>,
+    last: Cell<Option<i64>>,
+}
 impl Timer {
     pub fn start(waker: Waker) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -44,11 +48,21 @@ impl Timer {
                     }
                 }
             })?;
-        Ok(Self(tx))
+        Ok(Self::with_sender(tx))
     }
 
+    fn with_sender(commands: Sender<Option<i64>>) -> Self {
+        Self {
+            commands,
+            last: Cell::new(None),
+        }
+    }
     pub fn arm(&self, next: Option<i64>) {
-        let _ = self.0.send(next);
+        // Redrawing the pet is unrelated to alarms. Keep an unchanged timer
+        // asleep and re-arm deadlines already consumed by the worker.
+        if self.last.replace(next) != next || next.is_some_and(|at| at <= now_ms()) {
+            let _ = self.commands.send(next);
+        }
     }
 }
 
@@ -74,6 +88,21 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         drop(timer);
         assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn animation_frames_do_not_wake_a_timer_with_the_same_deadline() {
+        let (tx, rx) = mpsc::channel();
+        let timer = Timer::with_sender(tx);
+        let at = now_ms() + 90_000;
+        timer.arm(None);
+        timer.arm(Some(at));
+        for _ in 0..100 {
+            timer.arm(Some(at));
+        }
+        timer.arm(None);
+        timer.arm(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Some(at), None]);
     }
 
     #[test]

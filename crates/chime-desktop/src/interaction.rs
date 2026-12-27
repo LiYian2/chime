@@ -791,3 +791,14 @@ fn briefings_can_be_read_and_scheduled_without_interrupting_a_price_draft() {
     p.click("保存价位");
     assert_eq!(p.app.desk.data().alerts[0].code, "510300", "{}", p.labels());
 }
+
+#[test]
+fn tray_start_is_explicit_and_a_quick_capture_wins_over_a_hidden_panel() {
+    use commands::Start;
+    let mode = |s: &str| Start::parse(s.split_whitespace().map(std::ffi::OsString::from));
+    assert_eq!(mode(""), Start::Panel);
+    assert_eq!(mode("--data-dir --tray"), Start::Panel);
+    assert_eq!(mode("--data-dir abc --tray"), Start::Tray);
+    assert_eq!(mode("--tray --quick"), Start::Quick);
+    assert_eq!(mode("--quick --tray"), Start::Quick);
+}
