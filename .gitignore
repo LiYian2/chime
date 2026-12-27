@@ -28,6 +28,13 @@ examples/sync_state.json
 data.json
 .env
 .env.*
+verre.session
+push.json
+push-state.json
+market-state.json
+bookmarks.json
+briefings.json
+._*
 
 # User-supplied local sprite packs / copyrighted assets
 assets/pet_*.png
