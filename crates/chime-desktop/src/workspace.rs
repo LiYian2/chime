@@ -126,6 +126,8 @@ pub struct Workspace {
     pub tasks: TaskBook,
     pub reminders: ReminderBook,
     pub alerts: Vec<StockAlertRecord>,
+    #[serde(default)]
+    pub daily: crate::briefing::Daily,
     pub preferences: Preferences,
     #[serde(default)]
     pub hpc: HpcPreset,

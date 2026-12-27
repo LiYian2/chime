@@ -10,6 +10,10 @@ chime-desktop cli audit.list '{"actor":"reader","limit":5}'
 
 `cli help` 返回机器可读的操作目录。每条命令输出一个 JSON 对象。可以在 macOS 或 Ubuntu 桌面版运行时调用，应用会接收请求并更新显示。桌面版关闭时，命令会自行打开本机工作区、完成操作并退出。无需图形会话。
 
+## 读取今日微简报
+
+`chime-desktop cli brief.get '{"slot":"morning"}'` 只读上一个交易日的本机收盘参考、即将到期的规则和待确认提醒。传入 `"focus"` 查看新鲜的尾盘参考，传入 `"close"` 查看今天已观察到的触及档位和待办进展。均按北京时间归日。离线命令没有实时行情缓存，缺失档位单列在 `missing`。查询不会联网、确认提醒或修改发送记录。
+
 ## 一行速记
 
 桌面、托盘和 `chime-desktop --quick` 打开同一个输入框。Agent 可以通过 `quick.add` 直接写入。

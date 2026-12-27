@@ -2,6 +2,7 @@ mod agent;
 mod background;
 mod bookmarks;
 mod bridge;
+mod briefing;
 mod calendar;
 mod commands;
 mod exchange;

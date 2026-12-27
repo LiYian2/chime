@@ -46,6 +46,158 @@ fn sync(from: &Desk, to: &mut Desk) {
 }
 
 #[test]
+fn morning_report_uses_friday_close_strict_distance_active_expiry_and_pending_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = Profile::local(temp.path().to_owned());
+    let now = at() - 50 * MINUTE;
+    let fri = at() - 3 * DAY + 5 * HOUR;
+    let mut desk = profile.open(now).unwrap();
+    desk.save(fri - 10_000, |w, s| {
+        for (code, target, hours, enabled) in [
+            ("510300", 4., 72, true),
+            ("510300", 3.99, 73, true),
+            ("510300", 4.1, 1, false),
+            ("159915", 3., 1, true),
+            ("600519", 4., -1, true),
+        ] {
+            prices::write(
+                "price.add",
+                json!({"code":code,"target_price":target,
+                "is_enabled":enabled,"direction":"sell_above","expires_at_ms":now+hours*HOUR}),
+                w,
+                s,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut m = Market::new(&profile.dir);
+    let c = Calendar::default();
+    m.book.observe(desk.data(), &c, &quote(fri, 4.12), fri);
+    m.book.closes.save().unwrap();
+    m.book.settle(&mut desk, &c, Role::Local, fri).unwrap();
+    let id = desk.data().alerts[0].id.clone();
+    desk.save(fri + 1000, |w, s| {
+        prices::write(
+            "price.ack",
+            json!({"id":id,"expected_triggered_at_ms":fri}),
+            w,
+            s,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let before = std::fs::read(desk.path()).unwrap();
+    let read = |d: &mut Desk| {
+        crate::agent::execute(
+            d,
+            crate::agent::Request {
+                action: "brief.get".into(),
+                params: json!({"slot":"morning"}),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap()["result"]
+            .clone()
+    };
+    let report = read(&mut desk);
+    assert_eq!(report["day"], "2026-12-28");
+    assert_eq!(report["reference_day"], "2026-12-25");
+    assert_eq!(report["near"], json!([]), "3.00% is outside the window");
+    assert_eq!(report["expiring"].as_array().unwrap().len(), 2);
+    assert_eq!(report["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(report["missing"], 1);
+    m.book
+        .observe(desk.data(), &c, &quote(fri + 1000, 4.119), fri + 1000);
+    m.book.closes.save().unwrap();
+    let newer = read(&mut desk);
+    assert_eq!(newer["near"].as_array().unwrap().len(), 1);
+    assert!(newer["near"][0].as_str().unwrap().contains("510300"));
+    assert_eq!(std::fs::read(desk.path()).unwrap(), before);
+}
+
+#[test]
+fn closing_brief_keeps_actual_touch_after_the_near_notice_and_summarizes_real_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = at();
+    let mut a = Profile::local(tmp.path().join("a")).open(t).unwrap();
+    seed(&mut a).unwrap();
+    let mut book = Book::default();
+    let c = Calendar::default();
+    book.observe(a.data(), &c, &quote(t, 3.98), t);
+    assert!(book.settle(&mut a, &c, Role::Local, t).unwrap().0.is_some());
+    book.observe(a.data(), &c, &quote(t + 1, 3.94), t + 1);
+    assert!(book
+        .settle(&mut a, &c, Role::Local, t + 1)
+        .unwrap()
+        .0
+        .is_none());
+    let saved = std::fs::read(a.path()).unwrap();
+    book.observe(a.data(), &c, &quote(t + 2, 3.91), t + 2);
+    assert!(book
+        .settle(&mut a, &c, Role::Local, t + 2)
+        .unwrap()
+        .0
+        .is_none());
+    assert_eq!(
+        saved,
+        std::fs::read(a.path()).unwrap(),
+        "do not journal subsequent ticks"
+    );
+    a.save(t + 500, |w, s| {
+        let id = w.tasks.create("读论文", s)?;
+        let step = w.tasks.add_step(&id, "核对式 4", s)?;
+        w.tasks.set_step_done(&id, &step, true, s)?;
+        w.tasks.record(
+            &id,
+            None,
+            chime_core::tasks::Progress {
+                position: "第 12 页".into(),
+                note: "不应进入摘要的原文".into(),
+                ..Default::default()
+            },
+            s,
+        )?;
+        w.tasks.create("只有标题，无实际进度", s)?;
+        let previous = stamp(t - DAY, "clock");
+        let earlier = w.tasks.create("昨天的进度", &previous)?;
+        w.tasks.set_completed(&earlier, true, &previous)?;
+        Ok(())
+    })
+    .unwrap();
+    let mut b = Profile::local(tmp.path().join("b")).open(t).unwrap();
+    sync(&a, &mut b);
+    let mut read = |now| {
+        crate::agent::execute(
+            &mut b,
+            crate::agent::Request {
+                action: "brief.get".into(),
+                params: json!({"slot":"close"}),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap()["result"]
+            .clone()
+    };
+    let report = read(t + 5 * HOUR + 5 * MINUTE);
+    assert_eq!(report["touched"].as_array().unwrap().len(), 1);
+    assert!(report["touched"][0].as_str().unwrap().contains("3.950"));
+    assert_eq!(report["work"].as_array().unwrap().len(), 1);
+    let progress = report["work"][0].as_str().unwrap();
+    assert!(
+        progress.contains("读论文")
+            && progress.contains("核对式 4")
+            && progress.contains("第 12 页")
+    );
+    assert!(!progress.contains("原文"));
+    let tomorrow = read(t + DAY);
+    assert_eq!(tomorrow["touched"], json!([]));
+    assert_eq!(tomorrow["work"], json!([]));
+}
+
+#[test]
 fn concurrent_review_survives_an_earlier_normal_copy_and_acknowledgment() {
     let root = tempfile::tempdir().unwrap();
     let t = at();

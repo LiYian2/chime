@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 type Op = (&'static str, bool, &'static str);
-const AUDIT_OPS: &[Op] = &[
+const READ_OPS: &[Op] = &[
+    ("brief.get",false,"按北京时间读取今日微简报，slot 为 morning、focus 或 close。只读，不触发行情查询或提醒"),
     ("audit.list",false,"按新到旧列出修改记录，可选 record_id、actor、request_id、action、limit（1 到 200）、before（上一页最后一条修改 ID）"),
     ("audit.get",false,"传入修改记录 id，读取修改前后的内容"),
 ];
@@ -29,7 +30,7 @@ fn operations() -> impl Iterator<Item = &'static Op> {
         reminders::OPS,
         prices::OPS,
         quick::OPS,
-        AUDIT_OPS,
+        READ_OPS,
     ]
     .into_iter()
     .flatten()
@@ -215,6 +216,7 @@ pub fn execute(desk: &mut Desk, req: Request, now: i64) -> Result<Value, Error> 
     if !write {
         let data = desk.data();
         let mut result = match domain {
+            "brief" => crate::briefing::read(desk, req.params, now),
             "audit" => history(action, req.params, data),
             "price" => prices::read(action, req.params, data),
             "reminder" | "hpc" => reminders::read(action, req.params, data),

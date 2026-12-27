@@ -135,6 +135,8 @@ struct Delta {
     #[serde(skip_serializing_if = "Option::is_none")]
     prices: Option<PriceDelta>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    daily: Option<crate::briefing::Daily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hpc: Option<HpcPreset>,
 }
 impl Delta {
@@ -145,11 +147,13 @@ impl Delta {
             tasks: TaskDelta::between(&a.tasks, &b.tasks),
             alarms: AlarmDelta::between(&a.reminders, &b.reminders),
             prices: PriceDelta::between(&a.alerts, &b.alerts),
+            daily: b.daily.difference(&a.daily),
             hpc: (a.hpc != b.hpc).then(|| b.hpc.clone()),
         };
         (value.tasks.is_some()
             || value.alarms.is_some()
             || value.prices.is_some()
+            || value.daily.is_some()
             || value.hpc.is_some())
         .then_some(value)
     }
@@ -162,6 +166,9 @@ impl Delta {
         }
         if let Some(change) = &self.prices {
             change.apply(&mut w.alerts)?;
+        }
+        if let Some(change) = &self.daily {
+            w.daily.merge(change)?;
         }
         if let Some(hpc) = &self.hpc {
             if !hpc.valid() {

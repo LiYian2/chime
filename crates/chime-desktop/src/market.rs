@@ -93,6 +93,7 @@ impl Candidate {
 struct Book {
     pending: BTreeMap<String, Candidate>,
     closes: Closes,
+    seen: crate::briefing::Daily,
 }
 
 /// One notification represents all levels in a batch, but each price level
@@ -165,6 +166,17 @@ impl Book {
         }
         let reason = review(q, self.closes.previous(session, &q.symbol, now));
         for r in w.alerts.iter().filter(|r| r.market_symbol == q.symbol) {
+            if r.active_at(now)
+                && r.active_at(q.at_ms)
+                && r.stage_for(q.price) == Some(PriceStage::Reached)
+            {
+                self.seen.observe(
+                    &w.daily,
+                    crate::exchange::trading_date(q.at_ms),
+                    r,
+                    reason.is_some(),
+                );
+            }
             let Some(signal) = r.next_signal(q.price, q.at_ms, &q.source, now) else {
                 // Retain a witnessed first crossing even if it was brief.
                 // A repeat, on the other hand, needs continued proximity.
@@ -204,7 +216,8 @@ impl Book {
         role: Role,
         now: i64,
     ) -> Result<(Option<Delivery>, Option<i64>), String> {
-        if self.pending.is_empty() {
+        let marks = !self.seen.reached.is_empty();
+        if self.pending.is_empty() && !marks {
             return Ok((None, None));
         }
         let mut wake = None;
@@ -230,12 +243,15 @@ impl Book {
             }
             true
         });
-        if ready.is_empty() {
+        if ready.is_empty() && !marks {
             return Ok((None, wake));
         }
-        let notice = Delivery::new(&ready);
+        let notice = (!ready.is_empty()).then(|| Delivery::new(&ready));
         let mut fired: BTreeMap<_, _> = ready.into_iter().map(|(r, s)| (r.id.clone(), s)).collect();
         desk.update_at("market", now, |w| {
+            if marks {
+                w.daily.merge(&self.seen)?;
+            }
             for r in &mut w.alerts {
                 if let Some(signal) = fired.remove(&r.id) {
                     r.trigger(signal, now);
@@ -243,10 +259,13 @@ impl Book {
             }
             Ok(())
         })?;
-        for id in &notice.ids {
-            self.pending.remove(id);
+        self.seen = Default::default();
+        if let Some(n) = &notice {
+            for id in &n.ids {
+                self.pending.remove(id);
+            }
         }
-        Ok((Some(notice), wake))
+        Ok((notice, wake))
     }
 }
 
@@ -334,6 +353,10 @@ impl Market {
     }
     pub fn loading(&self) -> bool {
         self.worker.is_some() || self.manual
+    }
+
+    pub(crate) fn close_on(&self, symbol: &str, day: chrono::NaiveDate) -> Option<f64> {
+        self.book.closes.get(symbol, day)
     }
     pub fn refresh(&mut self) {
         self.manual = self.session.is_ok();
