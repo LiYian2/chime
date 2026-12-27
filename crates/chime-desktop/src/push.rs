@@ -38,6 +38,39 @@ pub struct Push {
 struct Receipt {
     id: String,
     members: Vec<String>,
+    // Immutable observation → original member. The provider sees only the
+    // batch ID, computed from members using the policy in force at delivery.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    observations: HashMap<String, Observation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    member: String,
+    triggered_at_ms: i64,
+}
+
+struct PriceKeys {
+    exact: String,
+    grouped: String,
+    original: Observation,
+}
+
+impl PriceKeys {
+    fn matches<'a>(
+        &self,
+        existing: impl Fn(&String) -> Option<&'a Observation>,
+    ) -> Option<&'a str> {
+        // Sync keeps the earlier delivery of two equivalent observations.
+        // A real subsequent escalation must have a later trigger, even if its
+        // quote was captured before the earlier notification was delivered.
+        [&self.exact, &self.grouped]
+            .into_iter()
+            .filter_map(existing)
+            .find(|o| self.original.triggered_at_ms <= o.triggered_at_ms)
+            .map(|o| o.member.as_str())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,11 +90,15 @@ impl State {
         if state.scope != config.key("topic", ()) {
             return Ok(vec![]);
         }
-        if state
-            .receipts
-            .iter()
-            .any(|r| r.members.is_empty() || r.id != config.key("batch", &r.members))
-        {
+        if state.receipts.iter().any(|r| {
+            r.members.is_empty()
+                || r.id != config.key("batch", &r.members)
+                || r.observations.iter().any(|(key, o)| {
+                    key.len() != 32
+                        || !key.bytes().all(|b| b.is_ascii_hexdigit())
+                        || r.members.binary_search(&o.member).is_err()
+                })
+        }) {
             return Err(STORAGE_ERROR);
         }
         Ok(state.receipts)
@@ -166,14 +203,37 @@ impl Service {
         }))
     }
 
-    fn price_key(&self, r: &Rule) -> Option<String> {
-        Some(self.config.key(
-            "price",
-            (&r.id, &r.target_version, r.signal_key(r.signal.as_ref()?)),
-        ))
+    fn price_keys(&self, r: &Rule) -> Option<PriceKeys> {
+        let signal = r.signal.as_ref()?;
+        let target = (&r.id, &r.target_version);
+        // Once-only peers can first observe the same event on different
+        // days. A subsequent day's actual delivery has a later trigger.
+        let exact = self
+            .config
+            .key("observation", (target, signal.stage, signal.round));
+        // A receipt created with escalation disabled can also match a peer
+        // that observed a different stage in the same group.
+        let grouped = self.config.key("group", (target, signal.round));
+        let member = self
+            .config
+            .key("price", (target.0, target.1, r.signal_key(signal)));
+        Some(PriceKeys {
+            exact,
+            grouped,
+            original: Observation {
+                member,
+                triggered_at_ms: r.triggered_at_ms?,
+            },
+        })
     }
 
-    fn enqueue(&mut self, kind: Kind, mut members: Vec<String>, now: i64) {
+    fn enqueue(
+        &mut self,
+        kind: Kind,
+        mut members: Vec<String>,
+        mut observations: HashMap<String, Observation>,
+        now: i64,
+    ) {
         members.sort_unstable();
         members.dedup();
         members.retain(|key| {
@@ -185,9 +245,14 @@ impl Service {
         if members.is_empty() {
             return;
         }
+        observations.retain(|_, o| members.binary_search(&o.member).is_ok());
         let id = self.config.key("batch", &members);
         self.items.push(Item {
-            receipt: Receipt { id, members },
+            receipt: Receipt {
+                id,
+                members,
+                observations,
+            },
             kind,
             posted: false,
             clearing: false,
@@ -292,6 +357,7 @@ impl Push {
         s.enqueue(
             Kind::Alarm,
             newly.iter().map(|o| s.config.key("alarm", &o.id)).collect(),
+            HashMap::new(),
             now,
         );
     }
@@ -301,15 +367,31 @@ impl Push {
             return;
         };
         let ids: HashSet<_> = delivery.ids.iter().collect();
-        s.enqueue(
-            Kind::Price,
-            w.alerts
+        let mut observations = HashMap::new();
+        let mut members = Vec::new();
+        for r in w
+            .alerts
+            .iter()
+            .filter(|r| ids.contains(&r.id) && r.outstanding(now))
+        {
+            let Some(keys) = s.price_keys(r) else {
+                continue;
+            };
+            if s.items
                 .iter()
-                .filter(|r| ids.contains(&r.id) && r.outstanding(now))
-                .filter_map(|r| s.price_key(r))
-                .collect(),
-            now,
-        );
+                .any(|i| keys.matches(|k| i.receipt.observations.get(k)).is_some())
+            {
+                continue;
+            }
+            members.push(keys.original.member.clone());
+            let alias = if r.notify_on_target {
+                keys.exact
+            } else {
+                keys.grouped
+            };
+            observations.insert(alias, keys.original);
+        }
+        s.enqueue(Kind::Price, members, observations, now);
     }
     pub fn tick(&mut self, w: &Workspace, now: i64, waker: Waker) -> Option<i64> {
         let s = self.service.as_mut()?;
@@ -342,9 +424,18 @@ impl Push {
                 active.insert(s.config.key("alarm", &o.id), expiry);
             }
         }
+        let original: HashMap<_, _> = s
+            .items
+            .iter()
+            .flat_map(|i| &i.receipt.observations)
+            .collect();
         for r in w.alerts.iter().filter(|r| r.outstanding(now)) {
-            if let Some(k) = s.price_key(r) {
-                active.insert(k, r.expires_at_ms);
+            if let Some(keys) = s.price_keys(r) {
+                let key = keys
+                    .matches(|k| original.get(k).copied())
+                    .map(String::from)
+                    .unwrap_or(keys.original.member);
+                active.insert(key, r.expires_at_ms);
             }
         }
         let count = |i: &Item| {

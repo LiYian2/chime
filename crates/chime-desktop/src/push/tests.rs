@@ -336,6 +336,20 @@ fn equal_price_events_share_an_opaque_sequence_and_mobile_ack_cancels_on_both() 
     ] {
         assert!(!posted.contains(private));
     }
+    let local = fs::read_to_string(p.dir.join("push-state.json")).unwrap();
+    for private in [
+        TOPIC,
+        TOKEN,
+        KEY,
+        "3.98",
+        "Private security",
+        "sensitive-rule-id",
+        "do not share this",
+        d.device_id(),
+        p.dir.to_str().unwrap(),
+    ] {
+        assert!(!local.contains(private));
+    }
     sender.accepted(seq, "message");
     backup.accepted(seq, "message");
     sync(&d, &mut peer);
@@ -567,4 +581,165 @@ fn remote_ack_before_a_scheduled_retry_dismisses_instead_of_republishing() {
     sender.accepted(sequence(&clear), "message_clear");
     assert_eq!(sender.tick(&d, NOW + 15_000), None);
     assert!(sender.request.try_recv().is_err());
+}
+
+fn price_edit(d: &mut Desk, mut changes: serde_json::Value, now: i64) {
+    changes["id"] = json!("sensitive-rule-id");
+    d.save(now, |w, at| {
+        prices::write("price.update", changes, w, at)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn price_ack(d: &mut Desk, now: i64) {
+    d.save(now, |w, at| {
+        let fired = w.alerts[0].triggered_at_ms.unwrap();
+        prices::write(
+            "price.ack",
+            json!({"id":"sensitive-rule-id","expected_triggered_at_ms":fired}),
+            w,
+            at,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn policy_changes_on_the_peer_do_not_cancel_retry_or_clear_before_ack() {
+    for (old_notify, changes) in [
+        (false, json!({"repeat_policy":"once"})),
+        (false, json!({"notify_on_target":true})),
+        (true, json!({"notify_on_target":false})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, mut d) = device(&dir.path().join("sender"));
+        let (_, mut peer) = device(&dir.path().join("peer"));
+        seed(&mut d, old_notify, None);
+        let mut sender = Phone::start(&p);
+        let event = observed(&mut d, 3.93, NOW);
+        sender.push.prices(d.data(), &event, NOW);
+        sender.tick(&d, NOW);
+        let post = sender.request();
+        sender.finish(Err(()));
+        assert_eq!(sender.tick(&d, NOW), Some(NOW + 15_000));
+        sync(&d, &mut peer);
+        price_edit(&mut peer, changes, NOW + 1000);
+        sync(&peer, &mut d);
+        assert!(d.data().alerts[0].outstanding(NOW + 2000));
+        assert_eq!(sender.tick(&d, NOW + 2000), Some(NOW + 15_000));
+        sender.tick(&d, NOW + 15_000);
+        assert_eq!(sender.request(), post);
+        sender.accepted(sequence(&post), "message");
+        sender.tick(&d, NOW + 15_000);
+        drop(sender);
+        let mut restarted = Phone::start(&p);
+        assert_eq!(restarted.tick(&d, NOW + 16_000), None);
+        assert_eq!(restarted.push.status(), "已启用");
+        price_ack(&mut peer, NOW + 17_000);
+        sync(&peer, &mut d);
+        restarted.tick(&d, NOW + 18_000);
+        let clear = restarted.request();
+        assert!(clear.contains("/clear"));
+        assert_eq!(sequence(&clear), sequence(&post));
+        restarted.accepted(sequence(&post), "message_clear");
+        assert_eq!(restarted.tick(&d, NOW + 18_000), None);
+    }
+}
+
+#[test]
+fn policy_edits_after_peer_quote_reconciliation_do_not_erase_a_shared_notification() {
+    for (first_price, second_price, changes, next_day) in [
+        (3.98, 3.92, json!({"repeat_policy":"once"}), false),
+        (3.92, 3.98, json!({"repeat_policy":"once"}), false),
+        (3.92, 3.98, json!({"notify_on_target":true}), false),
+        (3.92, 3.98, json!({"repeat_policy":"daily_once"}), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, mut d) = device(&dir.path().join("a"));
+        let (p2, mut other) = device(&dir.path().join("b"));
+        seed(&mut d, false, None);
+        if next_day {
+            price_edit(&mut d, json!({"repeat_policy":"once"}), NOW - 1);
+        }
+        let later = NOW + if next_day { 86_400_000 } else { 0 };
+        sync(&d, &mut other);
+        let mut a = Phone::start(&p);
+        let mut b = Phone::start(&p2);
+        for (desk, phone, price, now) in [
+            (&mut d, &mut a, first_price, NOW),
+            (&mut other, &mut b, second_price, later + 2000),
+        ] {
+            let event = observed(desk, price, now);
+            phone.push.prices(desk.data(), &event, now);
+            phone.tick(desk, now);
+        }
+        let shared = a.request();
+        assert_eq!(shared, b.request());
+        a.accepted(sequence(&shared), "message");
+        b.accepted(sequence(&shared), "message");
+        sync(&d, &mut other);
+        sync(&other, &mut d);
+        price_edit(&mut d, changes, later + 3000);
+        sync(&d, &mut other);
+        for (phone, desk) in [(&mut a, &d), (&mut b, &other)] {
+            phone.tick(desk, later + 4000);
+            assert_eq!(phone.push.status(), "摘要已送达服务");
+        }
+        price_ack(&mut other, later + 5000);
+        sync(&other, &mut d);
+        for (phone, desk) in [(&mut a, &d), (&mut b, &other)] {
+            phone.tick(desk, later + 6000);
+            let clear = phone.request();
+            assert!(clear.contains("/clear"));
+            assert_eq!(sequence(&shared), sequence(&clear));
+            phone.accepted(sequence(&shared), "message_clear");
+        }
+    }
+}
+
+#[test]
+fn an_actual_new_price_event_replaces_the_correct_pending_batch_and_disable_clears_it() {
+    for (changes, price, delay) in [
+        // The escalation quote predates the first trigger but follows its quote.
+        (json!({"notify_on_target":true}), 3.91, 500),
+        (json!({"target_price":4.0}), 3.98, 10_000),
+        (json!({"repeat_policy":"every30_min"}), 3.98, 1_810_000),
+        (json!({"repeat_policy":"daily_once"}), 3.98, 86_400_000),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, mut d) = device(dir.path());
+        seed(&mut d, false, None);
+        let mut sender = Phone::start(&p);
+        let first = observed(&mut d, 3.98, NOW);
+        sender.push.prices(d.data(), &first, NOW);
+        sender.tick(&d, NOW);
+        let post = sender.request();
+        sender.accepted(sequence(&post), "message");
+        sender.tick(&d, NOW);
+        price_edit(&mut d, changes, NOW + 100);
+        let new = observed(&mut d, price, NOW + delay);
+        sender.push.prices(d.data(), &new, NOW + delay);
+        sender.tick(&d, NOW + delay);
+        let second = sender.request();
+        assert!(!second.contains("/clear"));
+        assert_ne!(sequence(&second), sequence(&post));
+        sender.accepted(sequence(&second), "message");
+        sender.tick(&d, NOW + delay);
+        let clear = sender.request();
+        assert!(clear.contains("/clear"));
+        assert_eq!(sequence(&post), sequence(&clear));
+        sender.accepted(sequence(&clear), "message_clear");
+        sender.tick(&d, NOW + delay);
+        price_edit(&mut d, json!({"is_enabled":false}), NOW + delay + 1000);
+        sender.tick(&d, NOW + delay + 1000);
+        let removed = sender.request();
+        assert!(removed.contains("/clear"));
+        assert_eq!(sequence(&removed), sequence(&second));
+        sender.accepted(sequence(&removed), "message_clear");
+        sender.tick(&d, NOW + delay + 1000);
+        let local = fs::read_to_string(p.dir.join("push-state.json")).unwrap();
+        assert!(!local.contains(sequence(&second)));
+    }
 }
