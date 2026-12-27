@@ -1,6 +1,7 @@
 mod alarms;
 mod audit;
 mod journal;
+pub(crate) mod quick;
 mod settings;
 mod sync;
 mod tasks;
@@ -168,6 +169,9 @@ impl Chime {
                         }
                         ui.spacer();
                         ui.text(heading(now)).text_sm().muted();
+                        if icon_button(ui, "一行速记", IconName::Plus) {
+                            ui.open_window(quick::quick_window(), quick::quick_options());
+                        }
                         let pet_visible = ui.is_window_open(pet());
                         let (label, icon) = if pet_visible {
                             ("收起桌宠", IconName::EyeOff)

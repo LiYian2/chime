@@ -135,6 +135,8 @@ pub struct Preferences {
     pub show_pet: bool,
     pub notifications: bool,
     #[serde(default)]
+    pub quick_shortcut: bool,
+    #[serde(default)]
     pub market_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<SyncConfig>,
@@ -144,6 +146,7 @@ impl Default for Preferences {
         Self {
             show_pet: true,
             notifications: false,
+            quick_shortcut: false,
             market_paused: false,
             paused: None,
         }

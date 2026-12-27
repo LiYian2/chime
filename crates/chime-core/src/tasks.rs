@@ -169,13 +169,39 @@ impl TaskBook {
     }
 
     pub fn create(&mut self, name: &str, stamp: &TaskStamp) -> TaskResult<String> {
+        self.insert(title(name)?, TodoSource::Manual, stamp)
+    }
+
+    pub fn capture(&mut self, line: &str, stamp: &TaskStamp) -> TaskResult<String> {
+        if line.trim().is_empty() || line.chars().any(char::is_control) {
+            return Err("请填写一行内容");
+        }
+        self.insert(line.to_owned(), TodoSource::Inbox, stamp)
+    }
+
+    pub fn file_inbox(&mut self, id: &str, stamp: &TaskStamp) -> TaskResult<()> {
+        let t = self.task_mut(id, stamp)?;
+        if t.source != TodoSource::Inbox {
+            return Err("这条速记已经移出收件箱");
+        }
+        t.source = TodoSource::Manual;
+        touch(t, stamp);
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        title: String,
+        source: TodoSource,
+        stamp: &TaskStamp,
+    ) -> TaskResult<String> {
         stamp.validate()?;
         let id = new_id();
         self.todos.insert(
             0,
             TodoRecord {
                 id: id.clone(),
-                title: title(name)?,
+                title,
                 notes: String::new(),
                 deadline_ms: None,
                 remind_at_ms: None,
@@ -183,7 +209,7 @@ impl TaskBook {
                 is_pinned: false,
                 is_completed: false,
                 snoozed_count: 0,
-                source: TodoSource::Manual,
+                source,
                 linked_alert_id: None,
                 steps: Vec::new(),
                 updated_at_ms: stamp.at_ms,

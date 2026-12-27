@@ -10,6 +10,17 @@ chime-desktop cli audit.list '{"actor":"reader","limit":5}'
 
 `cli help` 返回机器可读的操作目录。每条命令输出一个 JSON 对象。可以在 macOS 或 Ubuntu 桌面版运行时调用，应用会接收请求并更新显示。桌面版关闭时，命令会自行打开本机工作区、完成操作并退出。无需图形会话。
 
+## 一行速记
+
+桌面、托盘和 `chime-desktop --quick` 打开同一个输入框。Agent 可以通过 `quick.add` 直接写入。
+
+```sh
+chime-desktop cli quick.add '{"text":"明天14:00 检查实验 #论文"}' --actor assistant --request-id experiment-1
+chime-desktop cli quick.add '{"text":"510300 <= 3.920 回踩前低"}' --actor assistant --request-id watch-1
+```
+
+返回 `result.id` 和 `result.kind`。定时提醒为 `reminder`，附带解析后的 `due_ms`。价位规则为 `price`。其他字句为 `inbox`，可用 `todo.get` 读取。请检查返回的种类，特别是输入过期或模糊时间时。跨午夜重试同一笔写入时复用请求编号，避免把「明天」又向后移一天。速记会进入修改历史和已开启的双机同步，请勿用来存放口令。
+
 ## 从一次阅读记录开始
 
 写入必须声明 `actor`，例如 `reader`，可以通过 `--actor`、请求体或环境变量 `CHIME_ACTOR` 设置。使用稳定的 `request_id` 时，相同操作重试会返回原来的 ID。以下命令会在当前工作区创建一件待办。

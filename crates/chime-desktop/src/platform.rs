@@ -10,13 +10,14 @@ const APP_ID: &str = "io.github.liyian2.chime";
 
 /// Claim the data directory before loading records. A second launch opens the
 /// existing panel, but a separate CHIME_DATA_DIR still runs independently.
-pub fn acquire_instance(data_dir: &Path) -> Result<Option<SingleInstance>, String> {
+pub fn acquire_instance(data_dir: &Path, quick: bool) -> Result<Option<SingleInstance>, String> {
     let profile = std::fs::create_dir_all(data_dir)
         .and_then(|()| data_dir.canonicalize())
         .map_err(|error| format!("无法访问 Chime 数据目录。{error}"))?;
     // CPUI hashes the name itself. Preserve non-UTF-8 paths as distinct names.
     let id = format!("{APP_ID}:{profile:?}");
-    match SingleInstance::acquire_with(&id, std::iter::empty::<OsString>()) {
+    let args = quick.then(|| OsString::from("--quick"));
+    match SingleInstance::acquire_with(&id, args) {
         Ok(Acquired::Held(instance)) => Ok(Some(instance)),
         Ok(Acquired::Forwarded) => Ok(None),
         Err(error) => Err(format!("无法确认 Chime 是否已在运行。{error}")),
@@ -32,6 +33,7 @@ pub struct Platform {
 #[derive(Debug, Eq, PartialEq)]
 pub enum PlatformEvent {
     OpenPanel(Option<String>),
+    Quick(Option<String>),
     ShowPet,
     NotificationClicked(String),
     Quit,
@@ -41,6 +43,7 @@ fn tray_action(event: TrayEvent) -> Option<PlatformEvent> {
     match event {
         TrayEvent::Clicked => Some(PlatformEvent::OpenPanel(None)),
         TrayEvent::Menu(id) if id == "open" => Some(PlatformEvent::OpenPanel(None)),
+        TrayEvent::Menu(id) if id == "quick" => Some(PlatformEvent::Quick(None)),
         TrayEvent::Menu(id) if id == "pet" => Some(PlatformEvent::ShowPet),
         TrayEvent::Menu(id) if id == "quit" => Some(PlatformEvent::Quit),
         _ => None,
@@ -61,6 +64,7 @@ impl Platform {
             tray.set_menu(
                 &TrayMenu::new()
                     .item(TrayItem::new("open", "打开主面板"))
+                    .item(TrayItem::new("quick", "一行速记"))
                     .item(TrayItem::new("pet", "显示桌宠"))
                     .separator()
                     .item(TrayItem::new("quit", "退出")),
@@ -81,7 +85,12 @@ impl Platform {
         let mut events = Vec::new();
         if let Some(instance) = &self.instance {
             events.extend(instance.activations().map(|activation| {
-                PlatformEvent::OpenPanel(activation.activation_token().map(str::to_owned))
+                let token = activation.activation_token().map(str::to_owned);
+                if activation.args() == ["--quick"] {
+                    PlatformEvent::Quick(token)
+                } else {
+                    PlatformEvent::OpenPanel(token)
+                }
             }));
         }
         if let Some(tray) = &self.tray {
@@ -249,6 +258,7 @@ mod tests {
         let events = [
             TrayEvent::Clicked,
             TrayEvent::Menu("open".into()),
+            TrayEvent::Menu("quick".into()),
             TrayEvent::Menu("pet".into()),
             TrayEvent::Menu("unknown".into()),
             TrayEvent::Menu("quit".into()),
@@ -259,6 +269,7 @@ mod tests {
             [
                 PlatformEvent::OpenPanel(None),
                 PlatformEvent::OpenPanel(None),
+                PlatformEvent::Quick(None),
                 PlatformEvent::ShowPet,
                 PlatformEvent::Quit,
             ]

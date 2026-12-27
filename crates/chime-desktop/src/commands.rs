@@ -3,7 +3,7 @@
 use crate::{agent, bridge, calendar::now_ms, replica::SyncConfig, workspace::Profile};
 use std::{env, ffi::OsString, path::Path};
 
-const HELP:&str="Chime · 两台桌面之间同步\n\n  --sync-host GROUP           让此 Ubuntu 设备接收同步\n  --sync-ssh ALIAS GROUP      用系统 SSH 别名连接 Ubuntu\n  --sync-relay ALIAS GROUP    通过独立中转同步，服务器明文存储变更\n  --sync-once                 使用已保存的设置交换一次\n  --sync-off                  暂停本机同步，保留数据\n  --import-rules FILE         从 v1 文件导入价位，源文件保持原样\n\n以上同步管理操作请先退出对应的桌面端。\n\n  --phone                     前台运行本机手机连接（macOS / Ubuntu）\n  cli help                    列出 Agent 可调用的操作\n  cli todo.list               输出待办 JSON\n  cli -                       从标准输入读取一条 JSON 请求\n\n通用选项 --data-dir PATH 可放在命令之前。macOS、Ubuntu 运行桌面端时也支持 cli。";
+const HELP:&str="Chime · 两台桌面之间同步\n\n  --sync-host GROUP           让此 Ubuntu 设备接收同步\n  --sync-ssh ALIAS GROUP      用系统 SSH 别名连接 Ubuntu\n  --sync-relay ALIAS GROUP    通过独立中转同步，服务器明文存储变更\n  --sync-once                 使用已保存的设置交换一次\n  --sync-off                  暂停本机同步，保留数据\n  --import-rules FILE         从 v1 文件导入价位，源文件保持原样\n\n以上同步管理操作请先退出对应的桌面端。\n\n  --quick                     唤起一行速记窗口\n  --phone                     前台运行本机手机连接（macOS / Ubuntu）\n  cli help                    列出 Agent 可调用的操作\n  cli todo.list               输出待办 JSON\n  cli -                       从标准输入读取一条 JSON 请求\n\n通用选项 --data-dir PATH 可放在命令之前。macOS、Ubuntu 运行桌面端时也支持 cli。";
 
 pub fn handle() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();

@@ -252,6 +252,7 @@ fn display(name: &str, value: &Value) -> String {
             ("priority", "normal") => "普通",
             ("priority", "high") => "高",
             ("source", "manual") => "手动添加",
+            ("source", "inbox") => "速记收件箱",
             ("source", "external_sync") => "外部导入",
             ("source", "clipboard") => "剪贴板",
             ("source", "stock_alert") => "价位提醒",

@@ -24,6 +24,7 @@ use cpui_desktop::SingleInstance;
 use platform::{Platform, PlatformEvent};
 use std::{collections::HashSet, time::Duration};
 use timer::Timer;
+use ui::quick::{quick_options, quick_window, Quick};
 use ui::Panel;
 use workspace::{Desk, Profile};
 
@@ -70,6 +71,7 @@ struct Chime {
     desk: Desk,
     profile: Profile,
     panel: Panel,
+    quick: Quick,
     bitmap: Bitmap,
     pet_position: Option<(f32, f32)>,
     through: bool,
@@ -123,6 +125,7 @@ impl Chime {
             cli: None,
             owner: None,
             panel: Panel::default(),
+            quick: Quick::default(),
         }
     }
 
@@ -368,8 +371,16 @@ impl App for Chime {
         let events = platform.events();
         let mut show = app.reopened();
         let mut activation = None;
+        self.quick.update(
+            app,
+            self.desk.data().preferences.quick_shortcut && !self.profile.is_demo(),
+        );
         for event in events {
             match event {
+                PlatformEvent::Quick(token) => {
+                    app.open_window(quick_window(), quick_options());
+                    app.focus_window_with_token(quick_window(), token.as_deref());
+                }
                 PlatformEvent::Quit => {
                     app.quit();
                     return;
@@ -440,6 +451,8 @@ impl App for Chime {
             self.notice_ui(ui);
         } else if ui.window() == price_notice() {
             self.price_notice_ui(ui);
+        } else if ui.window() == quick_window() {
+            self.quick_ui(ui);
         } else {
             self.panel_ui(ui);
         }
@@ -462,12 +475,14 @@ impl App for StartupError {
 }
 fn launch() -> Result<Option<Chime>, String> {
     let profile = Profile::load()?;
-    let Some(instance) = platform::acquire_instance(&profile.dir)? else {
+    let quick = std::env::args_os().skip(1).any(|s| s == "--quick");
+    let Some(instance) = platform::acquire_instance(&profile.dir, quick)? else {
         return Ok(None);
     };
     let owner = agent::ipc::wait_for_owner(&profile.dir)?;
     let desk = profile.open(now_ms())?;
     let mut app = Chime::new(desk, profile, Some(instance));
+    app.quick.launch = quick;
     app.owner = Some(owner);
     Ok(Some(app))
 }
@@ -481,7 +496,12 @@ fn main() -> Result<(), cpui::Error> {
         }
     }
     match launch() {
-        Ok(Some(app)) => cpui::run(panel_options().icon(default_pet()), app),
+        Ok(Some(app)) => cpui::run(
+            panel_options()
+                .visible(!app.quick.launch)
+                .icon(default_pet()),
+            app,
+        ),
         Ok(None) => Ok(()),
         Err(e) => {
             eprintln!("{e}");

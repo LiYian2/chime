@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod ipc;
 pub(crate) mod prices;
+pub(crate) mod quick;
 mod reminders;
 mod tasks;
 #[cfg(test)]
@@ -23,9 +24,15 @@ const AUDIT_OPS: &[Op] = &[
 ];
 
 fn operations() -> impl Iterator<Item = &'static Op> {
-    [tasks::OPS, reminders::OPS, prices::OPS, AUDIT_OPS]
-        .into_iter()
-        .flatten()
+    [
+        tasks::OPS,
+        reminders::OPS,
+        prices::OPS,
+        quick::OPS,
+        AUDIT_OPS,
+    ]
+    .into_iter()
+    .flatten()
 }
 pub fn catalog() -> Value {
     Value::Array(
@@ -257,6 +264,7 @@ pub fn execute(desk: &mut Desk, req: Request, now: i64) -> Result<Value, Error> 
         .write_as(audit, |w| {
             let retry = req.request_id.map(|_| req.params.clone());
             let result = match domain {
+                "quick" => quick::write(req.params, w, &at),
                 "price" => prices::write(action, req.params, w, &at),
                 "reminder" | "hpc" => reminders::write(action, req.params, w, &at),
                 _ => tasks::write(action, req.params, w, &at),

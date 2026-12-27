@@ -17,6 +17,7 @@ pub enum TodoPriority {
 #[serde(rename_all = "snake_case")]
 pub enum TodoSource {
     Manual,
+    Inbox,
     StockAlert,
     Clipboard,
     ExternalSync,

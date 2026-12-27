@@ -1,6 +1,6 @@
 use super::*;
 use crate::calendar::DAY;
-use chime_core::{tasks::Progress, TodoRecord};
+use chime_core::{tasks::Progress, TodoRecord, TodoSource};
 use std::collections::HashMap;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -293,12 +293,12 @@ impl Chime {
             }
         }
         let w = self.desk.data();
-        let mut active: Vec<_> = w
+        let (mut active, inbox): (Vec<_>, Vec<_>) = w
             .tasks
             .todos
             .iter()
             .filter(|t| !t.deleted && !t.is_completed)
-            .collect();
+            .partition(|t| t.source != TodoSource::Inbox);
         active.sort_by_key(|t| {
             (
                 t.deadline_ms.unwrap_or(i64::MAX),
@@ -312,7 +312,11 @@ impl Chime {
             .filter(|t| !t.deleted && t.is_completed)
             .collect();
         let mut changed = None;
-        if active.is_empty() {
+        if !inbox.is_empty() {
+            section(ui, &format!("收件箱  ·  {}", inbox.len()));
+            self.panel.task_rows(ui, &inbox, now, &mut changed);
+        }
+        if active.is_empty() && inbox.is_empty() {
             ui.column()
                 .items_center()
                 .w_fill()
@@ -331,7 +335,7 @@ impl Chime {
                         .muted()
                         .text_sm();
                 });
-        } else {
+        } else if !active.is_empty() {
             section(ui, &format!("进行中  ·  {}", active.len()));
             self.panel.task_rows(ui, &active, now, &mut changed);
         }
@@ -426,6 +430,18 @@ impl Panel {
 
 impl Chime {
     fn task_detail(&mut self, ui: &mut Ui<'_>, t: &TodoRecord, now: i64) {
+        if t.source == TodoSource::Inbox && !t.is_completed {
+            ui.row().items_center().w_fill().gap(10).children(|ui| {
+                ui.badge("收件箱");
+                ui.spacer();
+                if ui.button("移到进行中").small().outline().clicked() {
+                    let result = self
+                        .desk
+                        .save(now, |w, at| Ok(w.tasks.file_inbox(&t.id, at)?));
+                    self.panel.result(ui, result, "已移到进行中");
+                }
+            });
+        }
         ui.column().w_fill().gap(8).children(|ui| {
             ui.row().items_center().w_fill().gap(10).children(|ui| {
                 let mut done = t.is_completed;

@@ -16,6 +16,126 @@ fn add() -> Request {
         ..request("todo.add", json!({"title":"读论文","notes":"附录"}))
     }
 }
+
+fn capture(d: &mut Desk, text: &str, now: i64) -> Value {
+    let req = Request {
+        actor: Some("inbox".into()),
+        ..request("quick.add", json!({"text":text}))
+    };
+    let out = execute(d, req, now).unwrap();
+    assert!(out["audit_id"].is_string());
+    out["result"].clone()
+}
+
+#[test]
+fn quick_reminder_keeps_the_tag_and_resolves_tomorrow_on_the_local_calendar() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut d = Profile::local(temp.path().into()).open(0).unwrap();
+    let ms = |year, month, day, hour| {
+        crate::calendar::Moment {
+            date: cpui::Date::new(year, month, day),
+            time: cpui::Time::new(hour, 0),
+        }
+        .to_ms()
+        .unwrap()
+    };
+    let now = ms(2026, 12, 31, 17);
+    let saved = capture(&mut d, "明天14:00 检查实验 #论文", now);
+    assert_eq!(saved["kind"], "reminder");
+    let plan = execute(
+        &mut d,
+        request("reminder.get", json!({"id":saved["id"]})),
+        now,
+    )
+    .unwrap();
+    assert_eq!(plan["result"]["title"], "检查实验 #论文");
+    assert_eq!(saved["due_ms"], ms(2027, 1, 1, 14));
+    assert!(d.poll(ms(2027, 1, 1, 14) - 1).unwrap().is_empty());
+    assert_eq!(d.poll(ms(2027, 1, 1, 14)).unwrap().len(), 1);
+}
+
+#[test]
+fn quick_prices_use_the_exact_threshold_and_keep_the_analysis_note() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut d = Profile::local(temp.path().into()).open(0).unwrap();
+    for (input, code, direction, threshold, thesis) in [
+        (
+            "510300 <= 3.920 回踩前低",
+            "510300",
+            "buy_below",
+            3.92,
+            "回踩前低",
+        ),
+        (
+            "000001≥10.5 观察 放量",
+            "000001",
+            "sell_above",
+            10.5,
+            "观察 放量",
+        ),
+    ] {
+        let saved = capture(&mut d, input, 1000);
+        assert_eq!(saved["kind"], "price");
+        let result = execute(
+            &mut d,
+            request("price.get", json!({"id":saved["id"]})),
+            1001,
+        )
+        .unwrap();
+        let r = &result["result"];
+        assert_eq!(r["code"], code);
+        assert_eq!(r["target_price"], threshold);
+        assert_eq!(r["direction"], direction);
+        assert_eq!(r["thesis"], thesis);
+        assert_eq!(r["buffer_percent"], 0.0);
+        assert_eq!(r["repeat_policy"], "daily_once");
+    }
+}
+
+#[test]
+fn quick_unknown_lines_roundtrip_verbatim_in_the_inbox_without_creating_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut d = Profile::local(temp.path().join("left")).open(0).unwrap();
+    let mut other = Profile::local(temp.path().join("right")).open(0).unwrap();
+    let now = 1_800_000_000_000;
+    let inputs = [
+        "  随手记   #想法  ",
+        "510300 <= NaN",
+        "510300 < 3.920",
+        "明天25:60 休息",
+        "1999-12-01 12:00 过去了",
+        "x😆价格 ≤ 1",
+        "510300 ≥ 0",
+        "今天 14:99 吃饭",
+    ];
+    for text in inputs {
+        let result = capture(&mut d, text, now);
+        assert_eq!(result["kind"], "inbox");
+    }
+    other
+        .receive(&d.data().journal.since(&Default::default()).unwrap())
+        .unwrap();
+    for text in inputs {
+        let saved = other
+            .data()
+            .tasks
+            .todos
+            .iter()
+            .find(|t| t.title == text)
+            .unwrap();
+        assert_eq!(json!(saved.source), "inbox");
+    }
+    assert!(d.data().alerts.is_empty());
+    assert!(d.data().reminders.upcoming().is_empty());
+    for text in [" ", "第一行\n第二行"] {
+        let req = Request {
+            actor: Some("reader".into()),
+            ..request("quick.add", json!({"text":text}))
+        };
+        assert!(execute(&mut d, req, now).is_err());
+    }
+    assert_eq!(d.data().tasks.todos.len(), inputs.len());
+}
 #[test]
 fn audit_is_atomic_local_and_replicated_with_an_idempotent_receipt() {
     let temp = tempfile::tempdir().unwrap();

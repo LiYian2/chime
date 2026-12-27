@@ -9,6 +9,74 @@ fn demo() -> Chime {
 }
 
 struct Overlay(Chime);
+
+struct QuickWindow(Chime);
+
+#[test]
+fn quick_inbox_can_be_filed_as_an_active_todo_without_retyping() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::local(dir.path().to_owned());
+    let mut desk = profile.open(now_ms()).unwrap();
+    let id = desk
+        .save(now_ms(), |w, at| Ok(w.tasks.capture("以后整理仪器", at)?))
+        .unwrap();
+    let mut panel = PanelTest::new(Chime::new(desk, profile, None), 470., 530., ui::dark());
+    assert!(panel.labels().contains("收件箱  ·  1"));
+    panel.click("打开待办");
+    panel.click("移到进行中");
+    let task = panel.app.desk.data().tasks.get(&id).unwrap();
+    assert_eq!(task.source, chime_core::TodoSource::Manual);
+    assert_eq!(task.title, "以后整理仪器");
+}
+impl App for QuickWindow {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.quick_ui(ui);
+    }
+}
+
+#[test]
+fn quick_opens_from_the_header_autofocuses_and_saves_only_on_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::local(dir.path().to_owned());
+    let mut panel = PanelTest::new(
+        Chime::new(profile.open(now_ms()).unwrap(), profile, None),
+        470.,
+        530.,
+        ui::light(),
+    );
+    let point = panel.point("一行速记").expect("面板入口");
+    panel.ctx.input.pointer = Some(point);
+    panel.ctx.input.pressed = true;
+    panel.ctx.input.down = true;
+    panel.draw();
+    panel.ctx.input.down = false;
+    panel.ctx.input.released = true;
+    let frame = panel.ctx.frame(&mut panel.target, &mut panel.app);
+    assert!(frame.open_windows.iter().any(|(w, _)| *w == quick_window()));
+
+    let mut app = QuickWindow(panel.app);
+    let mut ctx = Context::new(ui::light());
+    let mut target = Offscreen::new(500., 144., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.text = "明天14:00 检查实验 #论文".into();
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n
+        .label()
+        .or_else(|| n.value())
+        .is_some_and(|s| s.contains("定时提醒") && s.contains("14:00"))));
+    assert!(app.0.desk.data().reminders.upcoming().is_empty());
+    ctx.input.keys.push(cpui::Key::Enter);
+    assert!(ctx.frame(&mut target, &mut app).close_window);
+    assert_eq!(app.0.desk.data().reminders.upcoming().len(), 1);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.text = "取消的草稿".into();
+    ctx.frame(&mut target, &mut app);
+    ctx.input.keys.push(cpui::Key::Escape);
+    assert!(ctx.frame(&mut target, &mut app).close_window);
+    assert!(app.0.desk.data().tasks.todos.is_empty());
+}
 impl App for Overlay {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.0.pet_ui(ui)
