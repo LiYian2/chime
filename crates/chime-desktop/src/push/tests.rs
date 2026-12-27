@@ -159,6 +159,108 @@ fn sequence(request: &str) -> &str {
     id
 }
 
+// Test the real publisher and receipt parser without contacting a public topic.
+// A private Unix socket is the only route available to this test transport.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CHIME_NTFY_TEST_BIN pointing to an official ntfy server binary"]
+fn official_ntfy_accepts_minimal_updates_and_acknowledgment() {
+    use std::{
+        io::Write,
+        os::unix::fs::FileTypeExt,
+        process::{Child, Command, Stdio},
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let exe = PathBuf::from(std::env::var_os("CHIME_NTFY_TEST_BIN").unwrap());
+    assert!(exe.is_absolute() && exe.is_file());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("server.yml"), "{}\n").unwrap();
+    let socket = root.join("ntfy.sock");
+    let mut server = Server(
+        Command::new(exe)
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .args([
+                "serve",
+                "--config",
+                "server.yml",
+                "--listen-http=-",
+                "--listen-unix",
+                "ntfy.sock",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        assert!(server.0.try_wait().unwrap().is_none(), "ntfy exited");
+        if socket.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(socket.symlink_metadata().unwrap().file_type().is_socket());
+    let mut values = config();
+    values.as_object_mut().unwrap().remove("token");
+    let cfg: Config = serde_json::from_value(values).unwrap();
+    let seq = cfg.key("test", "anonymous");
+    for (packet, expected) in [
+        (Packet::Prices(1), Some("1 档价位待确认")),
+        (Packet::Prices(2), Some("2 档价位待确认")),
+        (Packet::Clear, None),
+    ] {
+        let socket = socket.clone();
+        let transport: Transport = Arc::new(move |input| {
+            let local = input.replace("https://ntfy.sh/", "http://localhost/");
+            assert!(!local.contains("https:") && !local.contains("Authorization"));
+            let mut child = Command::new("/usr/bin/curl")
+                .env_clear()
+                .args(["-q", "-fsS", "--max-time", "5", "--unix-socket"])
+                .arg(&socket)
+                .args([
+                    "--proto",
+                    "=http",
+                    "--write-out",
+                    "%{http_code}",
+                    "--config",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(local.as_bytes())
+                .unwrap();
+            let reply = child.wait_with_output().unwrap();
+            assert!(reply.status.success());
+            let bytes = reply.stdout.strip_suffix(b"200").unwrap();
+            let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if let Some(text) = expected {
+                assert_eq!(body["message"], text);
+                assert_eq!(body["priority"], 4);
+                assert_eq!(body["title"], "Chime");
+            }
+            Ok((200, bytes.to_vec()))
+        });
+        assert!(cfg.send(&transport, &seq, packet).is_ok());
+    }
+}
+
 #[test]
 fn only_the_firing_device_posts_one_minimal_summary_for_the_batch() {
     let dir = tempfile::tempdir().unwrap();

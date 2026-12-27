@@ -47,3 +47,14 @@ PY
 - 同一批逻辑事件使用相同的 [ntfy 序列号](https://docs.ntfy.sh/publish/#updating-notifications)。网络分区时，若两台电脑恰好独立发送，支持序列号的客户端可以合并。不同的分批方式、客户端限制和服务回执丢失都可能造成重复，无法保证每条只响一次。
 - 掉线或服务暂时不可用时，在约 15 秒后重试一次，仍失败再等约 60 秒重试一次。最多三次请求，超过三分钟不再补发。已确认、已延后、已过期或被新一轮替代的事件不会继续催促。桌面提醒的原始记录仍可在 Chime 找到。
 - 在任意一端点「知道了」或处理提醒，确认同步到发出端后生效。一批提醒全部处理完，Chime 才会请求 ntfy [标为已读并撤下通知](https://docs.ntfy.sh/publish/#clearing-notifications)。延后或到价升级产生独立批次。ntfy 官方文档明确列出 Android 和 Web 支持撤销，iOS 上请以 Chime 内的确认状态为准。仅在手机通知栏划掉消息不会修改 Chime 记录。
+
+## 隔离验证
+
+常规测试覆盖跨机去重、确认、策略修改、重试和撤销。Ubuntu 还可以用官方 [ntfy 2.39.0 的 Linux 服务端](https://github.com/binwiederhier/ntfy/releases/tag/v2.39.0) 检查真实协议。把下面的路径改为已校验的可执行文件，在 Chime 源码根目录运行。
+
+```sh
+CHIME_NTFY_TEST_BIN=/path/to/ntfy \
+  cargo test --locked -p chime-desktop --bin chime-desktop official_ntfy -- --ignored
+```
+
+[测试](../crates/chime-desktop/src/push/tests.rs)创建临时目录，清空子进程环境，通过私有 Unix 套接字发送一档、更新为两档、再撤销。它检查服务实际返回的消息内容、优先级、主题、序列号和事件类型。测试使用虚构主题，不请求公网，不读取个人配置。手机通知权限、系统后台策略和公网送达需要另在自己的设备上核对。
