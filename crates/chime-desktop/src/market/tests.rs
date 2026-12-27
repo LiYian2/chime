@@ -198,6 +198,87 @@ fn closing_brief_keeps_actual_touch_after_the_near_notice_and_summarizes_real_pr
 }
 
 #[test]
+fn backup_corroborates_a_receipt_before_or_after_sync_without_another_notification() {
+    let root = tempfile::tempdir().unwrap();
+    let t = at();
+    let c = Calendar::default();
+    for scenario in ["before", "after", "cached"] {
+        let mut a = Profile::local(root.path().join(format!("a-{scenario}")))
+            .open(t)
+            .unwrap();
+        let mut b = Profile::local(root.path().join(format!("b-{scenario}")))
+            .open(t)
+            .unwrap();
+        seed(&mut a).unwrap();
+        sync(&a, &mut b);
+        let mut primary = Book::default();
+        let mut backup = Book::default();
+        let fri = t - 3 * DAY + 5 * HOUR;
+        backup.observe(b.data(), &c, &quote(fri, 4.05), fri);
+        let mut q = quote(t, 3.97);
+        q.previous_close = Some(3.97);
+        if scenario != "after" {
+            if scenario == "cached" {
+                q.previous_close = Some(4.05);
+            }
+            backup.observe(b.data(), &c, &q, t);
+            assert!(backup
+                .settle(&mut b, &c, Role::Backup, t)
+                .unwrap()
+                .0
+                .is_none());
+            q.previous_close = Some(3.97);
+        }
+        let fired = t + 1000;
+        q.at_ms = fired;
+        primary.observe(a.data(), &c, &q, fired);
+        let normal = primary
+            .settle(&mut a, &c, Role::Primary, fired)
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(!normal.title.contains("核对目标价"));
+        let ack = fired + 1000;
+        a.save(ack, |w, s| {
+            prices::write(
+                "price.ack",
+                json!({"id":"A","expected_triggered_at_ms":fired}),
+                w,
+                s,
+            )
+        })
+        .unwrap();
+        sync(&a, &mut b);
+        if scenario != "before" {
+            q.at_ms = ack + 1000;
+            backup.observe(b.data(), &c, &q, q.at_ms);
+        }
+        assert_eq!(
+            backup.settle(&mut b, &c, Role::Backup, ack + 1000).unwrap(),
+            (None, None)
+        );
+        sync(&b, &mut a);
+        sync(&a, &mut b);
+        assert_eq!(a.data().alerts, b.data().alerts);
+        let r = &a.data().alerts[0];
+        let s = r.signal.as_ref().unwrap();
+        assert_eq!(s.review, Some(PriceReview::ReferenceShift), "{scenario}");
+        assert_eq!(
+            (r.triggered_at_ms, r.acknowledged_at_ms, s.quote_at_ms),
+            (Some(fired), Some(ack), fired)
+        );
+        let saved = std::fs::read(b.path()).unwrap();
+        q.at_ms = t + GRACE;
+        backup.observe(b.data(), &c, &q, q.at_ms);
+        assert_eq!(
+            backup.settle(&mut b, &c, Role::Backup, q.at_ms).unwrap(),
+            (None, None)
+        );
+        assert_eq!(std::fs::read(b.path()).unwrap(), saved);
+    }
+}
+
+#[test]
 fn concurrent_review_survives_an_earlier_normal_copy_and_acknowledgment() {
     let root = tempfile::tempdir().unwrap();
     let t = at();
@@ -318,6 +399,146 @@ fn anomalous_gaps_are_labeled_for_review_on_both_desktops_before_delivery() {
             expected
         );
         assert!(r.next_signal(last, t + 1000, "sina", t + 1000).is_none());
+    }
+}
+
+#[test]
+fn witnessed_target_survives_a_later_near_quote_on_the_other_desktop() {
+    for (advance, last) in [(-500, 3.94), (0, 3.98), (10_000, 3.98)] {
+        let root = tempfile::tempdir().unwrap();
+        let t = at();
+        let c = Calendar::default();
+        let mut a = Profile::local(root.path().join("a")).open(t).unwrap();
+        let mut b = Profile::local(root.path().join("b")).open(t).unwrap();
+        seed(&mut a).unwrap();
+        edit(&mut a, t - 1, json!({"id":"A","notify_on_target":true}));
+        sync(&a, &mut b);
+        let mut primary = Book::default();
+        let mut backup = Book::default();
+        backup.observe(b.data(), &c, &quote(t, 3.94), t);
+        let (notice, due) = backup.settle(&mut b, &c, Role::Backup, t).unwrap();
+        assert!(notice.is_none());
+        let bounce = t + 10_000;
+        primary.observe(a.data(), &c, &quote(t + advance, 3.98), bounce);
+        let near = primary
+            .settle(&mut a, &c, Role::Primary, bounce)
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(near.body.contains("接近"));
+        if advance == 0 {
+            a.save(bounce, |w, s| {
+                prices::write(
+                    "price.ack",
+                    json!({"id":"A","expected_triggered_at_ms":bounce}),
+                    w,
+                    s,
+                )
+            })
+            .unwrap();
+        }
+        sync(&a, &mut b);
+        // A sync wake can run at the peer's trigger timestamp, before the
+        // arbitration deadline. This must not discard the witnessed crossing.
+        assert_eq!(
+            backup.settle(&mut b, &c, Role::Backup, bounce).unwrap(),
+            (None, due)
+        );
+        let due = due.unwrap();
+        let (once, next) = backup.settle(&mut b, &c, Role::Backup, due).unwrap();
+        assert_eq!(
+            once.expect("The other desktop missed the crossing").ids,
+            ["A"]
+        );
+        assert!(next.is_none());
+        sync(&b, &mut a);
+        sync(&a, &mut b);
+        assert_eq!(a.data().alerts, b.data().alerts);
+        let signal = a.data().alerts[0].signal.as_ref().unwrap();
+        assert_eq!(
+            (signal.stage, signal.quote_at_ms, signal.price),
+            (PriceStage::Reached, t, 3.94)
+        );
+        assert!(a.data().alerts[0].outstanding(due));
+        assert_eq!(a.data().alerts[0].last_price, Some(last));
+        backup.observe(b.data(), &c, &quote(due + 1, 3.92), due + 1);
+        assert_eq!(
+            backup.settle(&mut b, &c, Role::Backup, due + 1).unwrap(),
+            (None, None)
+        );
+    }
+}
+
+#[test]
+fn a_peer_receipt_cannot_upgrade_a_late_or_invalid_crossing() {
+    let root = tempfile::tempdir().unwrap();
+    let t = at();
+    let c = Calendar::default();
+    for case in [
+        "late", "daily", "expired", "changed", "stale", "disabled", "next-day",
+    ] {
+        let mut a = Profile::local(root.path().join(format!("a-{case}")))
+            .open(t)
+            .unwrap();
+        let mut b = Profile::local(root.path().join(format!("b-{case}")))
+            .open(t)
+            .unwrap();
+        seed(&mut a).unwrap();
+        edit(
+            &mut a,
+            t - 1,
+            json!({"id":"A","notify_on_target":case != "daily"}),
+        );
+        sync(&a, &mut b);
+        let mut primary = Book::default();
+        let mut backup = Book::default();
+        if case != "late" {
+            backup.observe(b.data(), &c, &quote(t, 3.94), t);
+            assert!(backup
+                .settle(&mut b, &c, Role::Backup, t)
+                .unwrap()
+                .0
+                .is_none());
+        }
+        let bounce = t + 10_000;
+        primary.observe(a.data(), &c, &quote(bounce, 3.98), bounce);
+        primary.settle(&mut a, &c, Role::Primary, bounce).unwrap();
+        sync(&a, &mut b);
+        let now = match case {
+            "late" => {
+                let mut late = quote(t, 3.94);
+                late.previous_close = Some(4.2);
+                backup.observe(b.data(), &c, &late, bounce + 1);
+                t + GRACE + 10_001
+            }
+            "expired" => {
+                edit(
+                    &mut b,
+                    bounce + 1,
+                    json!({"id":"A","expires_at_ms":bounce+1000}),
+                );
+                t + GRACE
+            }
+            "changed" => {
+                edit(&mut b, bounce + 1, json!({"id":"A","target_price":3.85}));
+                edit(&mut b, bounce + 2, json!({"id":"A","target_price":3.95}));
+                t + GRACE
+            }
+            "disabled" => {
+                edit(&mut b, bounce + 1, json!({"id":"A","is_enabled":false}));
+                t + GRACE
+            }
+            "stale" => t + 90_001,
+            "next-day" => t + DAY,
+            _ => t + GRACE,
+        };
+        let before = b.data().alerts.clone();
+        assert_eq!(
+            backup.settle(&mut b, &c, Role::Backup, now).unwrap(),
+            (None, None),
+            "{case}"
+        );
+        assert_eq!(before, b.data().alerts, "{case}");
     }
 }
 

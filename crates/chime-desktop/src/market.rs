@@ -55,24 +55,56 @@ struct Candidate {
     direction: chime_core::AlertDirection,
     target: f64,
     version: Option<String>,
-    quote: Quote,
-    review: Option<PriceReview>,
+    witnessed: PriceSignal,
+    review_only: bool,
     seen: i64,
 }
 impl Candidate {
+    fn eligible(&self, rule: &Rule, session: &Calendar, now: i64) -> bool {
+        rule.market_symbol == self.symbol
+            && self.version == rule.target_version
+            && self.direction == rule.direction
+            && self.target == rule.target_price
+            && session.fresh(now, self.witnessed.quote_at_ms)
+            && rule.active_at(now)
+            && rule.active_at(self.witnessed.quote_at_ms)
+    }
+
+    // A stronger warning can arrive while waiting for the peer or just
+    // after its receipt. Only corroborate the same live notification.
+    fn supplement(&self, rule: &Rule, session: &Calendar, now: i64) -> Option<PriceReview> {
+        let old = rule.signal.as_ref()?;
+        let q = &self.witnessed;
+        let reason = q.review?;
+        (q.review > old.review
+            && self.eligible(rule, session, now)
+            && session.fresh(now, old.quote_at_ms)
+            && rule.stage_for(q.price) == Some(q.stage)
+            && rule.signal_key(q) == rule.signal_key(old))
+        .then_some(reason)
+    }
+
     fn valid(&self, rule: &Rule, session: &Calendar, now: i64) -> Option<PriceSignal> {
-        let q = &self.quote;
-        if rule.market_symbol != self.symbol
-            || self.version != rule.target_version
-            || self.direction != rule.direction
-            || self.target != rule.target_price
-            || !session.fresh(now, q.at_ms)
-        {
+        let q = &self.witnessed;
+        if self.review_only || !self.eligible(rule, session, now) {
             return None;
         }
-        let mut signal = rule.next_signal(q.price, q.at_ms, &q.source, now)?;
-        signal.review = self.review;
-        Some(signal)
+        if let Some(mut signal) = rule.next_signal(q.price, q.quote_at_ms, &q.source, now) {
+            signal.review = q.review;
+            return Some(signal);
+        }
+        // A pending crossing can predate the peer's first observation of
+        // the rebound. Only upgrade a crossing witnessed before that receipt
+        // arrived. A newly received out-of-order quote cannot enter pending.
+        let previous = rule.signal.as_ref()?;
+        (rule.notify_on_target
+            && previous.stage == PriceStage::Near
+            && q.stage == PriceStage::Reached
+            && q.round == 0
+            && crate::exchange::trading_date(q.quote_at_ms)
+                == crate::exchange::trading_date(previous.quote_at_ms)
+            && rule.triggered_at_ms.is_some())
+        .then(|| q.clone())
     }
     fn due(&self, rule: &Rule, session: &Calendar, role: Role, now: i64) -> i64 {
         let target = match role {
@@ -83,9 +115,14 @@ impl Candidate {
         // Shorten arbitration near lunch, expiry, market close or the end
         // of a quote's lifetime. Revalidate after waking in every case.
         let last = session
-            .last_valid_ms(self.quote.at_ms)
+            .last_valid_ms(self.witnessed.quote_at_ms)
             .min(rule.expires_at_ms.unwrap_or(i64::MAX));
-        target.min(last.saturating_sub(1_000))
+        // A near receipt arriving at this very millisecond must not share
+        // its acknowledgment key with a pending upgrade.
+        target.min(last.saturating_sub(1_000)).max(
+            rule.triggered_at_ms
+                .map_or(i64::MIN, |fired| fired.saturating_add(1)),
+        )
     }
 }
 
@@ -177,33 +214,62 @@ impl Book {
                     reason.is_some(),
                 );
             }
-            let Some(signal) = r.next_signal(q.price, q.at_ms, &q.source, now) else {
-                // Retain a witnessed first crossing even if it was brief.
-                // A repeat, on the other hand, needs continued proximity.
-                if self.pending.get(&r.id).is_some_and(|p| {
-                    q.at_ms >= p.quote.at_ms
-                        && p.valid(r, session, now).is_some_and(|s| s.round > 0)
-                }) {
-                    self.pending.remove(&r.id);
-                }
-                continue;
-            };
-            let mut next = Candidate {
+            let candidate = |witnessed, review_only| Candidate {
                 symbol: q.symbol.clone(),
                 target: r.target_price,
                 version: r.target_version.clone(),
                 direction: r.direction,
-                quote: q.clone(),
-                review: reason,
+                witnessed,
+                review_only,
                 seen: now,
             };
+            let Some(signal) = r.next_signal(q.price, q.at_ms, &q.source, now) else {
+                // Retain a witnessed first crossing even if it was brief.
+                // A repeat, on the other hand, needs continued proximity.
+                if self.pending.get(&r.id).is_some_and(|p| {
+                    q.at_ms >= p.witnessed.quote_at_ms
+                        && p.valid(r, session, now).is_some_and(|s| s.round > 0)
+                }) {
+                    self.pending.remove(&r.id);
+                }
+                if let Some(old) = r.signal.as_ref().filter(|s| reason > s.review) {
+                    if let Some(stage) = r.stage_for(q.price) {
+                        let evidence = candidate(
+                            PriceSignal {
+                                stage,
+                                price: q.price,
+                                source: q.source.clone(),
+                                quote_at_ms: q.at_ms,
+                                round: old.round,
+                                review: reason,
+                            },
+                            true,
+                        );
+                        let priority = self.pending.get(&r.id).is_some_and(|p| {
+                            p.valid(r, session, now).is_some()
+                                || p.supplement(r, session, now) >= reason
+                        });
+                        if !priority && evidence.supplement(r, session, now).is_some() {
+                            self.pending.insert(r.id.clone(), evidence);
+                        }
+                    }
+                }
+                continue;
+            };
+            let mut next = candidate(
+                PriceSignal {
+                    review: reason,
+                    ..signal
+                },
+                false,
+            );
             if let Some(prev) = self.pending.get(&r.id) {
                 if let Some(older) = prev.valid(r, session, now) {
-                    if older.stage > signal.stage || q.at_ms <= prev.quote.at_ms {
+                    if older.stage > next.witnessed.stage || q.at_ms <= prev.witnessed.quote_at_ms {
                         continue;
                     }
                     next.seen = prev.seen;
-                    next.review = next.review.max(prev.review);
+                    next.witnessed.review = reason.max(prev.witnessed.review);
                 }
             }
             self.pending.insert(r.id.clone(), next);
@@ -222,6 +288,7 @@ impl Book {
         }
         let mut wake = None;
         let mut ready = Vec::new();
+        let mut reviews = BTreeMap::new();
         let lookup: BTreeMap<_, _> = desk
             .data()
             .alerts
@@ -233,6 +300,10 @@ impl Book {
                 return false;
             };
             let Some(signal) = p.valid(r, session, now) else {
+                if let Some(reason) = p.supplement(r, session, now) {
+                    reviews.insert(id.clone(), reason);
+                    return true;
+                }
                 return false;
             };
             let at = p.due(r, session, role, now);
@@ -243,7 +314,7 @@ impl Book {
             }
             true
         });
-        if ready.is_empty() && !marks {
+        if ready.is_empty() && reviews.is_empty() && !marks {
             return Ok((None, wake));
         }
         let notice = (!ready.is_empty()).then(|| Delivery::new(&ready));
@@ -255,11 +326,16 @@ impl Book {
             for r in &mut w.alerts {
                 if let Some(signal) = fired.remove(&r.id) {
                     r.trigger(signal, now);
+                } else if let (Some(reason), Some(signal)) = (reviews.get(&r.id), &mut r.signal) {
+                    signal.review = Some(*reason);
                 }
             }
             Ok(())
         })?;
         self.seen = Default::default();
+        for id in reviews.keys() {
+            self.pending.remove(id);
+        }
         if let Some(n) = &notice {
             for id in &n.ids {
                 self.pending.remove(id);

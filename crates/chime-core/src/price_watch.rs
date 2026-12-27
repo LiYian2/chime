@@ -90,8 +90,16 @@ impl StockAlertRecord {
     pub fn trigger(&mut self, signal: PriceSignal, now: i64) {
         self.triggered_at_ms = Some(now);
         self.acknowledged_at_ms = None;
-        self.last_price = Some(signal.price);
-        self.last_quote_at_ms = Some(signal.quote_at_ms);
+        // A backup can deliver a witnessed crossing after its peer has
+        // observed a later rebound. Keep the last quote in time order, as
+        // the replicated rule merge does, and the actual crossing in signal.
+        if self
+            .last_quote_at_ms
+            .is_none_or(|last| signal.quote_at_ms > last)
+        {
+            self.last_price = Some(signal.price);
+            self.last_quote_at_ms = Some(signal.quote_at_ms);
+        }
         self.signal = Some(signal);
     }
 
