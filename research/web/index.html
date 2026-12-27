@@ -43,7 +43,7 @@
         </section>
         <form id="pair" method="post" autocomplete="off" hidden>
           <h1 id="gate-name">连接研究库</h1>
-          <p class="muted">使用主机生成的配对码，在这台设备上查阅研究报告和历次目标价。</p>
+          <p class="muted">使用主机生成的配对码，查看行情、逐档价差和研究报告。新增盯盘需要单独授权。</p>
           <label class="field" for="code">配对码</label>
           <div class="input">
             <svg aria-hidden="true"><use href="#i-key"/></svg>
@@ -51,7 +51,7 @@
               autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
           </div>
           <label class="toggle"><input type="checkbox" id="keep" checked aria-describedby="privacy">保留本地副本</label>
-          <p id="privacy" class="small muted">仅在个人设备上开启。报告和价格将保存在此浏览器中，撤销授权后仍可能在下次联网前被查看。</p>
+          <p id="privacy" class="small muted">仅在个人设备上开启。副本包含报告、目标价和研究快照，实时行情不保存。撤销授权后，副本可能在下次联网前仍可查看。</p>
           <p id="gate-error" class="problem" role="alert" hidden></p>
           <button class="primary" id="connect" type="submit">连接研究库 <svg aria-hidden="true"><use href="#i-enter"/></svg></button>
         </form>
@@ -97,14 +97,19 @@
             </div>
           </div>
           <div class="columns" aria-hidden="true">
-            <span>标的 <span id="count"></span></span><span>卖一</span><span>主档</span><span>距主档</span>
+            <span>标的 <span id="count"></span></span><span>最新价</span><span>主档</span><span>距主档</span>
           </div>
           <div id="items"></div>
-          <p class="list-note muted">研究快照 · 价差按卖一相对主档计算</p>
+          <p id="market-note" class="list-note muted">可见报价自动更新 · 价差按最新价相对目标价计算</p>
         </aside>
         <section id="focus" tabindex="-1" aria-label="标的详情">
           <div id="detail"></div>
         </section>
+      </div>
+      <div id="tray" hidden>
+        <span id="choice-count" aria-live="polite"></span>
+        <button class="text" id="clear-choices" aria-label="清空选择">清空</button>
+        <button class="primary" id="review-choices">查看清单</button>
       </div>
     </section>
   </main>
@@ -115,13 +120,16 @@
     </div>
     <dl class="facts">
       <dt>设备名称</dt><dd id="device-name"></dd>
-      <dt>授权范围</dt><dd>只读</dd>
+      <dt>设备编号</dt><dd id="device-id"></dd>
+      <dt>研究资料</dt><dd>只读</dd>
+      <dt>盯盘权限</dt><dd id="watch-role"></dd>
       <dt>主机连接</dt><dd id="device-status"></dd>
       <dt>上次同步</dt><dd id="device-stamp"></dd>
     </dl>
+    <p class="muted small" id="watch-help" hidden></p>
     <div class="storage">
       <label class="toggle"><input id="offline" type="checkbox" aria-describedby="offline-desc">保留本地副本</label>
-      <p class="muted small" id="offline-desc">仅在个人设备上开启。离线时仍可查看已保存的内容，撤销授权需等设备重新连接。关闭后删除本地副本。</p>
+      <p class="muted small" id="offline-desc">副本只保存研究资料和目标价。实时行情和选档不保存。撤销授权需等设备重新连接。关闭后删除本地副本。</p>
     </div>
     <p id="device-activity" class="small muted" role="status" hidden></p>
     <p id="device-error" class="problem" role="alert" hidden></p>

@@ -1,15 +1,30 @@
 # 私有研究库
 
-这个可选服务让一台 Linux 主机维护版本，已配对的电脑和手机用浏览器查阅。每一档可以回到原表行列与当期报告。报价来自当期快照，实时盯盘仍在 [Chime 桌面端](MARKET.md) 独立运行。服务不收集桌面工作区、剪贴板、仓位或 SSH 私钥。
+一台 Linux 主机维护研究版本。已配对的电脑和手机都可以看报价、比较各档目标价、追溯原表和报告。浏览器默认只读。主机可以给某台设备单独开启**仅新增盯盘**，选档并确认后才写入 Ubuntu 的 Chime。两台[桌面端](MARKET.md)继续各自盯盘。
 
 ## 浏览与授权
 
 - 先连接私有网络，再通过受信任的 HTTPS 地址访问。首页只含公开程序。主机执行 `chime-research pair Phone --code-only` 生成 16 位随机单次码，15 分钟后失效。给每台设备或每个浏览器单独发码，设备名可以自定。
-- 选择是否保留本地副本。首次下载完成后，搜索名称或代码，按市场筛选。列表里的“距主档”按卖一快照除以主档再减一计算。缺失显示为横线。“查看出处”显示 CSV 文件、逻辑行号和列名。按“阅读报告”跳到当期小节。“历次修订”可以核对研究日、修改时间、变更原因和各档差异。
+- 选择是否保留本地副本。首次下载完成后，搜索名称或代码，按市场筛选。“查看出处”显示表名、逻辑行号和列名。“阅读报告”跳到当期小节。“历次修订”可以核对研究日、修改时间、变更原因和各档差异。
 - 设备令牌使用 HTTPS 的 HttpOnly Cookie，最长 180 天。主机运行 `chime-research devices` 查看设备 ID、配对状态和到期时间，运行 `chime-research revoke DEVICE_ID` 撤销指定设备或作废未使用的码。网页退出会同时清除本地副本并撤销该授权。离线退出时，浏览器会在重新连接后完成主机确认。
 - 开启副本后，研究记录和关联报告保存在该浏览器的 IndexedDB，浏览器清理、存储不足或无痕会话结束可能使副本丢失。缓存中的资料依赖系统用户账户和浏览器环境保护。设备离线时无法远程擦除。网页下次查询遇到授权失效时清理副本，已另存的文件不受影响。
 - 主屏幕独立应用与普通标签页可能分别保存凭证。想用主屏幕访问时，建议先添加，再从主屏幕打开并配对。连接中断后可重试。如配对码已被使用而设备未收到登录 Cookie，需要重新发码。
-- 只有主机可以发布。HTTP 没有提交研究记录、浏览服务器目录、直接下载整个 SQLite 文件或写入 Chime 正式规则的接口。
+- 只有主机可以发布研究记录。网页无法改删旧盯盘规则、代为确认提醒、浏览主机目录或下载数据库文件。授予新增权限不会改变研究库的只读范围。
+
+## 看行情和逐档价差
+
+列表显示最新报价和距主档百分比。点开标的查看其余档位。价差百分比为 **（最新价 − 目标价）÷ 目标价 × 100%**，另列达到目标还需涨跌的金额。小于等于目标的提醒与大于等于目标的提醒分别判断。“距主档近”会分批核对筛选结果并按差距绝对值排序，过期和缺价置后。为避免选档时列表跳动，排序完成后保持位置，重新同步可重排。
+
+- 最新版同时标出来源、原始报价时间（北京时间）和状态。盘中只有在匹配市场时段且满足新鲜度要求时才标为实时。延迟、过期和休市价用于对照，不触发提醒。缺价或离线不计算当前价差。历史版本保留当时卖一和收盘快照，价差按当时卖一计算。
+- 沪深北用 CNY，香港用 HKD。港股保留五位代码和三位小数。按[港交所证券代码分配](https://www.hkex.com.hk/-/media/HKEX-Market/Products/Securities/Stock-Code-Allocation-Plan/scap.pdf#page=2)，此版仅接入以 0 开头的港币柜台，排除 00000、09000 至 09599、09700 至 09849。不会把美元或人民币柜台当作港元比较。
+- 每批最多 50 个研究库内的标的。可见区域通常约 10 秒刷新，页面隐藏时暂停。相同代码的并发请求合并。主机短暂保留内存缓存，盘中最多 8 秒，休市最多 3 分钟。查看报价仅向行情源发送代码和常规网络请求信息。报价、选择和确认凭证不会写入研究库、离线副本或 Service Worker 缓存。已确认的 Chime 规则、审计和实际触发事件按桌面规则保存和同步。
+
+## 从研究库挑选盯盘档位
+
+1. 搜索标的，选择最新版中可用的主档或备选档。可跨标的多选，一次最多 24 档。只读设备也可选档、查看清单，没有提交入口。情景档只用于比较。
+2. 到“设备与同步”核对设备名称、编号和权限。主机对该浏览器授权后点“立即同步”。打开“核对加入”检查方向、目标价、币种和档位。点击“确认加入正式盯盘”才会新增。默认到价提醒、缓冲 0%、每日一次，继承研究记录的有效期，按北京时间到该日结束。
+3. 主机按最新研究版本重新计算提交内容。预览 120 秒后失效。期间若撤权、更新研究版或工作区变化，重新核对。相同标的、方向、价格或已使用的规则 ID 会阻止重复新增。任一冲突整批取消，已删除档位不会被网页重新启用。后续修订不会自动修改旧规则。
+4. 写入成功后，Ubuntu 的 Chime 记录一条含设备和研究版本来源的审计。网页写入只提交到 Ubuntu 本地，运行该机的 Chime 后才会持续盯盘并通过现有同步连接发送变更。确认界面超时可重新核对已有状态，离线不会排队补交。另一台已收到规则的桌面可以独立盯盘。
 
 ## 快速试用
 
@@ -122,9 +137,43 @@ systemctl --user status chime-research.service --no-pager
 - macOS 可在当前用户的 SSL 信任设置中同时指定站点证书和主机 IP，在 Safari 进行验证。部分浏览器不支持这种按主机名限定的系统设置。请保留 TLS 校验，避免扩大系统信任。移动设备可能需要手动安装专用签发证书，先了解对该设备的影响。可参考 [Apple 的说明](https://support.apple.com/zh-cn/102390) 和 [Android 证书管理说明](https://support.google.com/pixelphone/answer/2844832?hl=zh-Hans)。
 - 接口通过 HTTPS 提供 `POST /api/pair`、`GET /api/sync`、`GET /api/reports/{sha256}` 和 `POST /api/logout`。网页用 `library`、`after`、上一记录的 `last` 和本批上界 `until` 增量拉取。单页上限 128，库标识或游标不匹配时重新获取全部版本。缓存只保存公开界面，私有副本在全部报告成功获取后一次性提交。
 
-## 与桌面端联动及测试
+## 为服务启用行情和新增盯盘
 
-`chime-research preview MARKET CODE LEVEL_KEY` 生成最新有效档位的最小化 Chime 参数。支持的市场、代码和报价精度以桌面端为准。研究正文和原始路径不会进入试跑请求。停用、撤回、过期、未通过成交假设、港股和情景档会被拒绝。
+先把同步组内的 macOS 和 Ubuntu 都升级至包含 `price.add_many` 和港股支持的版本，旧版无法读取港股规则。打开一次 Ubuntu 的 Chime，核对已建立的本机工作区和同步设置。示例使用默认安装路径。未安装以下配置时，原服务仍可独立提供研究资料。
+
+```sh
+set -eu
+umask 077
+unit="$HOME/.config/systemd/user"
+deploy="$HOME/.local/share/chime-research/current/research/deploy"
+test -x "$HOME/.local/lib/chime/chime-desktop"
+test -f "$HOME/.local/share/chime/workspace.json"
+chime-research watch-devices
+install -d -m 0700 "$unit/chime-research.service.d"
+install -m 0600 "$deploy/live.conf" "$unit/chime-research.service.d/"
+install -m 0600 "$deploy/chime-research-watch.service" "$unit/"
+systemctl --user daemon-reload
+systemctl --user enable --now chime-research-watch.service
+systemctl --user restart chime-research.service
+systemctl --user status chime-research.service chime-research-watch.service --no-pager
+```
+
+只需要行情时，可只安装 `live.conf` 并重启 HTTPS 服务。行情通过专用的 `price.quote` 调用，使用程序内置日历，不读取个人工作区的日历覆盖项。未启动新增服务时，已配对设备仍可看行情。公开发行时只分发通用配置示例。
+
+| 主机命令 | 作用 |
+| --- | --- |
+| `chime-research watch-devices` | 列出已配对且有效的设备及新增权限。首次使用会建立独立权限库 |
+| `chime-research watch-grant DEVICE_ID` | 仅对已核对的完整设备 ID 开启新增权限，网页点击“立即同步”后生效 |
+| `chime-research watch-revoke DEVICE_ID` | 立即使未提交的确认失效，保留研究与报价读取权限 |
+| `chime-research watch-audit` | 查看授权及撤销历史，不显示设备令牌 |
+
+权限以浏览器会话为单位，重新配对不会继承。恢复研究资料时同时停止两个服务，保留 `store/access.sqlite3` 与 `authority/watch.sqlite3` 的当前版本。两者分别记录读取和新增权限。桌面审计用 `price.add_many` 和设备标识记录实际新增。停止 `chime-research-watch.service` 可暂停新增而不影响读者。
+
+浏览器向同源 `POST /api/quotes` 发送 `symbols`，例如 `["XSHG.510300","XHKG.00700"]`。已授权设备用 `POST /api/watch/inspect` 逐档核对已有规则，不生成确认凭证。同一标的存在多个同方向、同价位的研究档时，可以任选一个。网页核对清单时，`POST /api/watch/preview` 按整批查重，重复选择时需移除多余档位。两者只接受由 `revision` 和 `key` 组成的 `items`。`POST /api/watch/add` 另需同一会话、相同顺序的短期 `plan`。主机经私有 Unix 套接字独立复核身份、最新研究版和工作区版本。浏览器无法调用任意 CLI、传递自选价格或更改已有规则。
+
+## 单档试跑和测试
+
+`chime-research preview MARKET CODE LEVEL_KEY` 生成最新有效档位的最小化 Chime 参数。支持的市场、代码和报价精度以桌面端为准。研究正文和原始路径不会进入试跑请求。停用、撤回、过期、未通过成交假设、非支持币种和情景档会被拒绝。
 
 `simulate` 还需要 `--revision`、`--binary` 及 `--profile`。它只写入本用户独占的全新试跑目录或已由此工具标记的同一试跑目录，拒绝正式数据或已配置同步路径。重试同一版本会沿用审计回执，人工修改或删除后不覆盖。服务不会自动生成正式盯盘规则。
 
@@ -133,9 +182,11 @@ CHIME_TEST_BIN="$PWD/target/debug/chime-desktop" "$py" -m unittest discover -s r
 python3 research/tests/check_tls.py
 # Linux 上用 HTTPS 回环服务模拟虚拟网卡重建，约半分钟
 "$py" -m research.tests.check_reconnect
-# 下面两项可选，需要已安装 Playwright 和 Chromium
+# 以下浏览器测试需要已安装 Playwright 和 Chromium
 python3 research/tests/check_layout.py
 python3 -m research.tests.check_browser
+python3 -m research.tests.check_live_ui
+CHIME_TEST_BIN="$PWD/target/debug/chime-desktop" python3 -m research.tests.check_watch_browser
 ```
 
 浏览器测试只使用临时配置、回环服务和合成数据。测试环境只接受临时回环证书对应的公钥。生产代码没有跳过证书验证的选项。

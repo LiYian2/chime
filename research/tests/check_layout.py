@@ -47,11 +47,11 @@ const revisions = [
   {...base,id:"long",seq:7,market:"XBSE",code:"832017",name:"青石文化传播与创意设计集团",
     ask:"42.10", eligible:null, status:"withdrawn",valid_until:"2025-10-12",
     summary:"<img src=x onerror=alert(1)>",method:"ab".repeat(150)},
-  ...Array.from({length:333},(_,i)=>({...base,seq:i+8,id:"test"+i,code:String(610000+i),
+  ...Array.from({length:333},(_,i)=>({...base,seq:i+8,id:"test"+i,code:String(600100+i),
      name:["芦苇纸业","澜海电气","新野精工","知行设计"][i%4]+(i<4?"":i),
      ask:(44.5+(i%17)*0.4).toFixed(2),eligible:i%3===1?false:true})),
   ...Array.from({length:333},(_,i)=>({...older,seq:i+400,id:"earlier"+i,
-    code:String(610000+i),as_of:"2026-08-19"})),
+    code:String(600100+i),as_of:"2026-08-19"})),
 ];
 const state = {
   authorized:false, online:true, keep:false, label:'演示设备',
@@ -60,8 +60,20 @@ const state = {
 let mode = "";
 window.addEventListener("simulation", ({detail}) => {mode = detail});
 window.syncCalls = 0;
+window.pricesRead = new Set();
 export const client = {
   async restore() {return {...state}},
+  async quotes(symbols) {
+    if (symbols.length > 50 || new Set(symbols).size !== symbols.length) throw new Error("报价批次无效");
+    const quotes = {};
+    for (const symbol of symbols) {
+      window.pricesRead.add(symbol);
+      const rev = revisions.find(item => item.market + "." + item.code === symbol);
+      quotes[symbol] = rev.ask == null ? {state:"missing",price:null} :
+        {price:rev.ask,source:"tencent",at_ms:1795149015000,state:"closed",valid_until_ms:null};
+    }
+    return {checked_at_ms:1795149150000,refresh_ms:60000,quotes};
+  },
   async pair(code, keep) {
     if(code !== 'test-only') throw new Error('配对码无效');
     state.authorized = true;
@@ -175,11 +187,16 @@ def exercise(browser, root, width, dark, folder):
 
         search = page.get_by_role("searchbox")
         expect(button("青岚科技")).to_have_count(1)
+        expect(button("芦苇纸业332")).to_contain_text("48.10")
+        assert 0 < page.evaluate("window.pricesRead.size") < 50
+        expect(button("青岚科技")).not_to_contain_text("+10.00%")
+        capture(page, folder, f"{width}-list")
+        page.get_by_label("排序方式").select_option(label="距主档近")
+        expect(page.get_by_text("可比较 336 / 337 只")).to_be_visible(timeout=5000)
+        assert page.evaluate("window.pricesRead.size") == 337
         expect(button("青岚科技")).to_contain_text("+10.00%")
         expect(button("云杉实业")).to_contain_text("−17.00%")
         expect(button("长河制造")).not_to_contain_text("54.00")
-        capture(page, folder, f"{width}-list")
-        page.get_by_label("排序方式").select_option(label="距主档近")
         listing = (
             page.get_by_role("complementary").get_by_role("button").filter(has_text="%")
         )

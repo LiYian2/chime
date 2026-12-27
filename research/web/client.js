@@ -1,5 +1,5 @@
-// The browser receives no write credential. A complete snapshot and all documents
-// it references commit together, or the previous offline library stays intact.
+// A complete research snapshot and its documents commit together. Quotes,
+// watch requests and receipts never enter the offline copy.
 const dbName = "chime-research-1";
 const prefsKey = dbName + "-control";
 const empty = () => ({authorized: false, online: false, keep: false, label: "", syncedAt: "", revisions: []});
@@ -42,7 +42,7 @@ function progress(text) {
 
 window.addEventListener("offline", () => {
   if (!current.authorized) return;
-  if (current.keep) current = {...current, online: false};
+  if (current.keep) current = {...current, online: false, watch_mode: "read"};
   else reset(standby());
 });
 
@@ -165,6 +165,30 @@ async function api(path, body, timeout = 14000) {
   }
 }
 
+// Independent from the report download queue. Do not let a late response
+// update or sign out a newly paired session, including one in another tab.
+async function transient(path, body) {
+  const epoch = prefs().epoch;
+  const device = current.device;
+  const library = current.library;
+  const valid = () => current.authorized && current.online && navigator.onLine &&
+    current.device === device && current.library === library && prefs().epoch === epoch;
+  if (!valid()) throw new Failure(0);
+  if (path.startsWith("watch/") && !["add", "trial"].includes(current.watch_mode)) throw new Failure(403);
+  try {
+    const result = await api(path, body);
+    if (!valid()) throw new Superseded();
+    return result;
+  } catch (error) {
+    if (error.status === 401 && valid()) await discard(false);
+    if (error.status === 403 && path.startsWith("watch/") && valid()) {
+      current.watch_mode = "read";
+      window.dispatchEvent(new Event("research-watch-denied"));
+    }
+    throw error;
+  }
+}
+
 async function discard(pendingLogout) {
   // Hide the private view even if the metadata write itself fails.
   reset(standby("clearing"));
@@ -252,7 +276,9 @@ async function save(next, control) {
       if (control.keep && stamp && stamp !== control.stamp) throw new Superseded();
       for (const id of existing) if (!ids.has(id)) reports.delete(id);
       for (const doc of updates) reports.put(doc, doc.id);
-      lib.put(next, "head");
+      const snapshot = {...next};
+      delete snapshot.watch_mode;
+      lib.put(snapshot, "head");
       // Publish opt-in before commit. If the preference write fails the
       // entire transaction aborts, so no hidden copy can be left behind.
       if (!control.keep) enabling = settings({keep: true});
@@ -292,6 +318,7 @@ async function readPages(base, keep) {
     if (page.cursor !== (last?.seq || 0) || page.more !== (page.cursor < head) ||
         (page.more && !page.revisions.length)) throw new Failure(409);
     if (!page.more) return {authorized: true, keep, online: true, device, library,
+      watch_mode: ["add", "trial"].includes(page.watch_mode) ? page.watch_mode : "read",
       label: page.label, syncedAt: new Date().toISOString(), revisions};
   }
 }
@@ -330,7 +357,7 @@ async function sync() {
       return empty();
     }
     if (keep && base.authorized && error instanceof Failure && (error.status === 0 || error.status >= 500)) {
-      return current = {...base, online: false};
+      return current = {...base, online: false, watch_mode: "read"};
     }
     if (control.epoch && (!base.authorized || !keep)) return standby(prefs().verifying ? "verify" : "sync", error.message);
     throw error;
@@ -356,6 +383,11 @@ export const client = {
   },
 
   sync: () => serial(sync),
+
+  quotes: symbols => transient("quotes", {symbols}),
+  inspect: items => transient("watch/inspect", {items}),
+  preview: items => transient("watch/preview", {items}),
+  add: (items, plan) => transient("watch/add", {items, plan}),
 
   pair(code, keep) {
     return serial(async () => {

@@ -22,6 +22,27 @@ const stamp = new Intl.DateTimeFormat("sv-SE", {
 });
 const timestamp = iso => iso ? stamp.format(new Date(iso)) : "尚未同步";
 const key = rev => rev.market + "." + rev.code;
+const quotes = new Map();
+const quoteStates = {live: "实时", delayed: "延迟", closed: "休市", stale: "过期", missing: "缺价", failed: "失败"};
+const sourcesByName = {tencent: "腾讯", sina: "新浪"};
+const quoteStamp = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium",
+});
+let quoteEpoch = 0;
+let quoteTimer;
+let expiryTimer;
+let fetching = false;
+let ranking = null;
+const choices = new Map();
+const checks = new Map();
+const maxChoices = 24;
+let review = null;
+let inspection = 0;
+let inspectionTimer;
+const authorizeHint = "在 Mac 上运行“授权盯盘.command”，按本机的设备名称与编号授权后，回到本页点“立即同步”。";
+const monitorHint = "请保持 Ubuntu 上的 Chime 运行，以持续盯盘并同步到其他电脑。";
+const watchMode = () => state?.online && ["add", "trial"].includes(state.watch_mode) ? state.watch_mode : "read";
+const scopes = {read: "只读 · 可选档比较", add: "正式盯盘 · 仅新增", trial: "隔离试用 · 不写入正式盯盘"};
 
 function el(tag, cls, ...content) {
   const node = document.createElement(tag);
@@ -58,22 +79,267 @@ function groupRevisions(revisions) {
 
 const mainLevel = rev => rev.levels.find(level => level.role === "primary");
 
-function distance(rev, level = mainLevel(rev)) {
-  if (rev.ask == null || !(Number(level?.price) > 0)) return null;
-  const percent = (Number(rev.ask) / Number(level.price) - 1) * 100;
-  return Number.isFinite(percent) ? percent : null;
+// Imported prices have up to eight decimal places. Compare integer values
+// before rounding, including when a difference is smaller than 0.01%.
+function units(price) {
+  const [whole, fraction = ""] = String(price).split(".");
+  return BigInt(whole + fraction.padEnd(8, "0"));
 }
 
-function gapLabel(percent) {
-  if (percent == null) return "—";
-  const value = Math.abs(percent).toFixed(2);
-  const sign = percent < 0 ? "−" : percent > 0 ? "+" : "";
-  if (value === "0.00" && percent !== 0) return percent > 0 ? "<+0.01%" : ">−0.01%";
-  return sign + value + "%";
+function difference(price, level) {
+  if (!price || !level) return null;
+  const target = units(level.price);
+  const delta = units(price) - target;
+  const amount = delta < 0n ? -delta : delta;
+  const percent = (amount * 20000n + target) / (2n * target);
+  let label = (delta > 0n ? "+" : delta < 0n ? "−" : "") +
+    percent / 100n + "." + String(percent % 100n).padStart(2, "0") + "%";
+  if (delta && !percent) label = delta > 0n ? "<+0.01%" : ">−0.01%";
+  return {delta, amount, label, relative: Number(amount) / Number(target)};
+}
+
+function gapLabel(price, level) {
+  return difference(price, level)?.label || "—";
+}
+
+function paintDistance(node, rev, level) {
+  const historical = groups.get(key(rev))[0] !== rev;
+  const quote = quotes.get(key(rev));
+  const diff = difference(historical ? rev.ask : quote?.price, level);
+  const [amount, percent] = node.children;
+  if (!diff) {
+    node.classList.remove("reached");
+    amount.textContent = historical ? "当期无卖一" : "价差 —";
+    percent.textContent = "";
+    return;
+  }
+  const {delta, amount: value, label} = diff;
+  const lower = level.direction === "buy_below";
+  const reached = lower ? delta <= 0n : delta >= 0n;
+  const places = rev.currency === "HKD" ? 3 : 2;
+  const decimals = String(value % 100000000n).padStart(8, "0").replace(/0+$/, "").padEnd(places, "0");
+  const money = value / 100000000n + "." + decimals + (rev.currency === "HKD" ? " 港元" : " 元");
+  const context = historical ? "当期 · " : quote.state === "live" ? "" : quoteStates[quote.state] + " · ";
+  amount.textContent = context + (delta === 0n ? "正好到价" :
+    reached ? "已达到 · " + (lower ? "低 " : "高 ") + money : (lower ? "还需跌 " : "还需涨 ") + money);
+  percent.textContent = "距目标 " + label;
+  node.classList.toggle("reached", reached && !context);
 }
 
 function expired(rev) {
   return rev.valid_until && rev.valid_until < timestamp(new Date()).slice(0, 10);
+}
+
+// Match the host's instrument and currency checks before requesting quotes.
+// A five-digit code alone does not imply a HKD counter.
+function supported({market, currency, code}) {
+  if (market === "XHKG") {
+    return currency === "HKD" && /^0[0-9]{4}$/.test(code) && code !== "00000" &&
+      !(code >= "09000" && code <= "09599") && !(code >= "09700" && code <= "09849");
+  }
+  if (currency !== "CNY" || !/^[0-9]{6}$/.test(code) || code === "000000") return false;
+  if (market === "XSHG") return /^(60|68|5[01235678])/.test(code);
+  if (market === "XSHE") return /^(00|30|1[568])/.test(code);
+  return market === "XBSE" && /^(83|87|88|920)/.test(code);
+}
+
+function quoteFor(rev) {
+  return state?.online && !supported(rev) ? {state: "missing"} : quotes.get(key(rev));
+}
+
+function quoteInfo(quote) {
+  if (!quote) return state?.online ? "等待报价" : "离线 · 无现价";
+  if (quote.state === "failed") return "报价更新失败 · 请稍后重试";
+  if (quote.price == null) return "暂无有效报价 · 研究快照仅供对照";
+  const stamp = sourcesByName[quote.source] + " · " + quoteStamp.format(quote.at_ms) + " 北京时间";
+  if (quote.state === "delayed" && quote.lag > 0) {
+    const seconds = String(quote.lag % 60).padStart(2, "0");
+    return stamp + " · 取价时延迟 " + Math.floor(quote.lag / 60) + " 分 " + seconds + " 秒 · 不触发提醒";
+  }
+  return ["delayed", "stale"].includes(quote.state) ? stamp + " · 不触发提醒" : stamp;
+}
+
+function paintRow(row, rev) {
+  const quote = quoteFor(rev);
+  const price = row.querySelector(".ask");
+  price.querySelector("span").textContent = quote?.price ?? "—";
+  price.querySelector("small").textContent = quote ? quoteStates[quote.state] : state?.online ? "…" : "离线";
+  price.dataset.state = quote?.state || "";
+  price.title = quoteInfo(quote) + " · " + rev.currency;
+  row.lastElementChild.textContent = gapLabel(quote?.price, mainLevel(rev));
+}
+
+function updateSummary(band, rev) {
+  const historical = groups.get(key(rev))[0] !== rev;
+  const quote = quoteFor(rev);
+  const price = historical ? rev.ask : quote?.price;
+  const [latest, , gap] = band.querySelectorAll("dd");
+  band.querySelector("dt").textContent = historical ? "当期卖一" :
+    quote?.price ? quoteStates[quote.state] + "报价" : "最新价";
+  latest.textContent = price ?? "—";
+  gap.textContent = gapLabel(price, mainLevel(rev));
+  band.querySelector(".quote-info").textContent = historical ?
+    "历史版 · 价差按当期卖一计算" : quoteInfo(quote);
+}
+
+function refreshPrices(changed) {
+  for (const row of $("items").querySelectorAll(".row")) {
+    if (changed && !changed.has(row.dataset.key)) continue;
+    paintRow(row, groups.get(row.dataset.key)[0]);
+  }
+  const band = $("detail").querySelector(".band");
+  if (band && selected) {
+    const revisions = groups.get(selected);
+    const rev = revisions.find(r => r.id === version) || revisions[0];
+    updateSummary(band, rev);
+    $("detail").querySelectorAll(".distance").forEach((node, i) => paintDistance(node, rev, rev.levels[i]));
+  }
+}
+
+function visibleSymbols() {
+  const visible = new Set(selected ? [selected] : []);
+  const area = $("items").getBoundingClientRect();
+  if (area.height) {
+    for (const row of $("items").querySelectorAll(".row")) {
+      const box = row.getBoundingClientRect();
+      if (box.top >= area.bottom) break;
+      if (box.bottom > area.top) visible.add(row.dataset.key);
+    }
+  }
+  return [...visible].filter(id => supported(groups.get(id)[0]));
+}
+
+function nearest(id) {
+  const q = quotes.get(id);
+  if (!q || q.state === "stale") return Infinity;
+  return difference(q.price, mainLevel(groups.get(id)[0]))?.relative ?? Infinity;
+}
+
+// Ranking is an explicit, bounded pass over the current filter. Freeze the
+// order afterwards so a new tick cannot move a row under the user's finger.
+function startRanking() {
+  ranking = null;
+  if (!state?.online) {
+    $("market-note").textContent = "离线 · 仅可查阅研究快照";
+  } else if ($("sort").value !== "nearest" || !$("items").querySelector(".row")) {
+    $("market-note").textContent = "可见报价自动更新 · 价差按最新价相对目标价计算";
+  } else {
+    const ids = Array.from($("items").querySelectorAll(".row"), row => row.dataset.key);
+    ranking = new Set(ids.filter(id => supported(groups.get(id)[0]) && !(quotes.get(id)?.next > Date.now())));
+    rankProgress();
+  }
+}
+
+function rankProgress() {
+  if (!ranking) return;
+  const items = $("items");
+  if (ranking.size) {
+    const count = items.childElementCount;
+    $("market-note").textContent = "正在核对筛选结果 · " + (count - ranking.size) + " / " + count + " 只";
+    return;
+  }
+  ranking = null;
+  const active = items.contains(document.activeElement) ? document.activeElement : null;
+  const rows = [...items.children].map(row => ({row, distance: nearest(row.dataset.key)}));
+  const count = rows.filter(entry => Number.isFinite(entry.distance)).length;
+  rows.sort((a, b) => a.distance - b.distance ||
+    a.row.dataset.key.localeCompare(b.row.dataset.key, "en"));
+  items.replaceChildren(...rows.map(entry => entry.row));
+  active?.focus({preventScroll: true});
+  $("market-note").textContent = "可比较 " + count + " / " + rows.length +
+    " 只 · 无主档、过期或缺价排在末尾 · 同步后重排";
+}
+
+// The validity window comes from the host's clock. Charge the entire
+// network round trip and account for both device sleep and clock changes.
+function unpackQuote(q, feed, start, monotonic) {
+  const next = Date.now() + Math.min(300000, Math.max(5000, Number(feed.refresh_ms) || 15000));
+  if (!q || !["live", "closed", "stale", "delayed"].includes(q.state) ||
+      !Object.hasOwn(sourcesByName, q.source) || !Number.isSafeInteger(q.at_ms) ||
+      q.at_ms <= 0 || q.at_ms > 8640000000000000 ||
+      !/^\d{1,12}(?:\.\d{1,8})?$/.test(q.price) || !(Number(q.price) > 0)) {
+    return {state: "missing", next};
+  }
+  if (q.state !== "live") {
+    const lag = Number.isSafeInteger(feed.checked_at_ms) ? Math.floor((feed.checked_at_ms - q.at_ms) / 1000) : 0;
+    return {...q, next, lag};
+  }
+  const ttl = Number.isSafeInteger(q.valid_until_ms) && Number.isSafeInteger(feed.checked_at_ms)
+    ? q.valid_until_ms - feed.checked_at_ms : 0;
+  return {...q, next, expires: start + ttl, deadline: monotonic + ttl};
+}
+
+function expireQuotes() {
+  clearTimeout(expiryTimer);
+  const changed = new Set();
+  const now = Date.now();
+  const clock = performance.now();
+  let next = Infinity;
+  for (const [symbol, quote] of quotes) {
+    if (quote.state !== "live") continue;
+    const left = Math.min(quote.expires - now, quote.deadline - clock);
+    if (left <= 0) {
+      quote.state = "stale";
+      changed.add(symbol);
+    } else next = Math.min(next, left);
+  }
+  if (changed.size) refreshPrices(changed);
+  if (next < Infinity && document.visibilityState === "visible") {
+    expiryTimer = setTimeout(expireQuotes, Math.ceil(next));
+  }
+}
+
+function scheduleQuotes(delay = 100) {
+  clearTimeout(quoteTimer);
+  if (state?.online && document.visibilityState === "visible") {
+    quoteTimer = setTimeout(loadQuotes, delay);
+  }
+}
+
+async function loadQuotes() {
+  if (fetching || !state?.online || document.visibilityState !== "visible") return;
+  const token = quoteEpoch;
+  const start = Date.now();
+  const monotonic = performance.now();
+  const visible = visibleSymbols();
+  if (!visible.length && !ranking?.size) return;
+  const due = visible.filter(id => !(quotes.get(id)?.next > start));
+  const symbols = [...new Set(ranking ? [...due, ...ranking] : due)].slice(0, 50);
+  if (!symbols.length) {
+    const delay = Math.min(...visible.map(id => quotes.get(id).next)) - start;
+    return scheduleQuotes(Math.min(300000, Math.max(100, delay)));
+  }
+  fetching = true;
+  try {
+    const feed = await client.quotes(symbols);
+    if (token !== quoteEpoch) return;
+    for (const symbol of symbols) {
+      quotes.set(symbol, unpackQuote(feed.quotes[symbol], feed, start, monotonic));
+    }
+  } catch {
+    if (token !== quoteEpoch) return;
+    for (const symbol of symbols) quotes.set(symbol, {state: "failed", next: Date.now() + 15000});
+  } finally {
+    if (token === quoteEpoch) {
+      fetching = false;
+      expireQuotes();
+      refreshPrices(new Set(symbols));
+      if (ranking) {
+        symbols.forEach(id => ranking.delete(id));
+        rankProgress();
+      }
+      scheduleQuotes(250);
+    }
+  }
+}
+
+function resetQuotes() {
+  quoteEpoch++;
+  clearTimeout(quoteTimer);
+  clearTimeout(expiryTimer);
+  fetching = false;
+  ranking = null;
+  quotes.clear();
 }
 
 function listRow(rev) {
@@ -87,10 +353,11 @@ function listRow(rev) {
   if (key(rev) === selected) row.setAttribute("aria-current", "true");
   row.append(
     el("span", "symbol", el("strong", "", rev.name), subtitle),
-    el("span", "ask", rev.ask ?? "—"),
+    el("span", "ask", el("span", ""), el("small", "")),
     el("span", "", target?.price ?? "—"),
-    el("span", target && rev.ask != null ? "gap" : "muted", gapLabel(distance(rev))),
+    el("span", target ? "gap" : "muted"),
   );
+  paintRow(row, rev);
   return row;
 }
 
@@ -101,11 +368,9 @@ function renderList(reset = false) {
     (rev.name.toLowerCase().includes(query) || rev.code.includes(query))
   );
   const sort = $("sort").value;
-  const nearest = rev => Math.abs(distance(rev) ?? Infinity);
   rows.sort((a, b) => {
     const code = () => key(a).localeCompare(key(b), "en");
     if (sort === "code") return a.code.localeCompare(b.code) || code();
-    if (sort === "nearest") return nearest(a) - nearest(b) || code();
     if (sort === "modified") return Date.parse(b.recorded_at) - Date.parse(a.recorded_at) || code();
     return b.as_of.localeCompare(a.as_of) || b.seq - a.seq;
   });
@@ -124,6 +389,8 @@ function renderList(reset = false) {
     $("workspace").classList.remove("reading");
   }
   if (!keepSelection || !reset) renderDetail(!keepSelection);
+  startRanking();
+  scheduleQuotes();
 }
 
 function setMarket(value) {
@@ -142,6 +409,7 @@ function select(id) {
   currentRow()?.setAttribute("aria-current", "true");
   $("workspace").classList.add("reading");
   renderDetail(true);
+  scheduleQuotes();
   $("focus").focus({preventScroll: true});
 }
 
@@ -151,32 +419,322 @@ function currentRow() {
 
 function back() {
   $("workspace").classList.remove("reading");
+  inspectLevels();
   currentRow()?.focus({preventScroll: true});
+  scheduleQuotes();
 }
 
 function summary(rev) {
   const main = mainLevel(rev);
   const metrics = el("dl", "metrics");
   const add = (label, value) => metrics.append(el("div", "", el("dt", "", label), el("dd", "", value ?? "—")));
-  add("卖一快照", rev.ask);
+  add("最新价");
   add("主档目标", main?.price);
-  add("距主档", gapLabel(distance(rev)));
+  add("距主档");
   const quoteDate = el("span", "", rev.quote_date ?? "日期未知");
-  const footer = el("div", "footnote", el("span", "", quoteDate, " · 收盘 " + (rev.close ?? "—")),
-    el("span", "", "距主档 = (卖一 ÷ 主档 − 1) × 100%"));
-  return el("section", "band", metrics, footer);
+  const footer = el("div", "footnote", el("span", "quote-info"),
+    el("span", "", "研究快照 ", quoteDate, " · 卖一 " + (rev.ask ?? "—") + " · 收盘 " + (rev.close ?? "—")));
+  const band = el("section", "band", metrics, footer);
+  updateSummary(band, rev);
+  return band;
+}
+
+function revisionIssue(rev) {
+  if (rev !== groups.get(key(rev))[0]) return "历史版本只供比较，返回最新版后可选档。";
+  if (rev.status !== "review") return "本版" + statuses[rev.status] + "，不能加入盯盘。";
+  if (expired(rev)) return "本版已过期，不能加入盯盘。";
+  if (rev.eligible === false) return "成交假设未通过，不能加入盯盘。";
+  if (!supported(rev)) return "该市场、币种或代码暂不支持盯盘。";
+  return state.online ? "" : "离线时不能选档或加入盯盘。";
+}
+
+function levelIssue(rev, level) {
+  if (!["primary", "alternative"].includes(level.role)) return "仅供参考";
+  const precision = rev.market === "XHKG" || /^(50|51|52|53|55|56|57|58|15|16|18)/.test(rev.code) ? 3 : 2;
+  const digits = (level.price.split(".")[1] || "").replace(/0+$/, "");
+  return digits.length > precision ? "最多 " + precision + " 位小数" : "";
+}
+
+const choiceId = (rev, level) => rev.id + ":" + level.key;
+
+function updateTray() {
+  $("tray").hidden = !choices.size;
+  $("review-choices").textContent = {read: "查看清单", add: "核对加入", trial: "核对试用"}[watchMode()];
+  const instruments = new Set(Array.from(choices.values(), entry => key(entry.rev)));
+  $("choice-count").textContent = choices.size ? "已选 " + instruments.size + " 只 · " + choices.size + " 档" : "";
+  $("detail").querySelectorAll(".pick").forEach(button => {
+    const chosen = choices.has(button.dataset.choice);
+    const full = !chosen && choices.size >= maxChoices;
+    button.disabled = full;
+    button.setAttribute("aria-pressed", String(chosen));
+    button.textContent = full ? "已选满" : chosen ? "✓ 已选" : "选择";
+  });
+}
+
+function clearChoices(keepSelection = false) {
+  inspection++;
+  clearTimeout(inspectionTimer);
+  if (!keepSelection) choices.clear();
+  if (review) {
+    review.close();
+    review.remove();
+    review = null;
+  }
+  updateTray();
+}
+
+function paintChoices(rev, container) {
+  const hint = container.querySelector(".pick-hint");
+  if (!hint) return;
+  const issue = revisionIssue(rev);
+  const mode = watchMode();
+  hint.textContent = issue || (mode === "read"
+    ? "当前设备仅可查看，可先选档比较。"
+    : scopes[mode] + "。可跨标的选档。");
+  if (!issue && mode === "read") {
+    hint.append(action("如何授权", "text", () => $("settings").click()));
+  }
+  container.querySelectorAll(".pick-slot").forEach((slot, i) => {
+    const level = rev.levels[i];
+    const id = choiceId(rev, level);
+    const result = checks.get(id);
+    const reason = levelIssue(rev, level) || (mode === "read" || result?.status === "ready" ? "" :
+      result?.status === "exists" ? (mode === "trial" ? "已加入试用" : "已加入盯盘") :
+      result?.reason || "核对中…");
+    slot.replaceChildren();
+    slot.hidden = Boolean(issue);
+    if (issue) return;
+    if (reason) {
+      slot.append(el("span", "small muted", reason));
+      return;
+    }
+    const button = action("选择", "pick", () => {
+      if (!choices.delete(id) && choices.size < maxChoices && !revisionIssue(rev)) {
+        choices.set(id, {rev, level});
+      }
+      updateTray();
+    });
+    button.setAttribute("aria-label", "选择 " + level.label + " " +
+      (level.direction === "buy_below" ? "不高于 " : "不低于 ") + level.price + " " + rev.currency);
+    button.dataset.choice = id;
+    button.setAttribute("aria-pressed", String(choices.has(id)));
+    slot.append(button);
+  });
+}
+
+const forHost = ({rev, level}) => ({revision: rev.id, key: level.key});
+
+// Never pair a server result with the wrong row, even if the host reordered
+// them. A missing, unexpected or repeated row cannot enable confirmation.
+function resultsFor(reply, items, mode) {
+  if (reply?.mode !== mode || !Array.isArray(reply.items) || reply.items.length !== items.length) {
+    throw new Error("请重新核对清单。");
+  }
+  const relation = item => item.revision + ":" + item.key;
+  const results = new Map(reply.items.map(row => [relation(row), row]));
+  return items.map(item => {
+    const row = results.get(relation(item));
+    if (!row || typeof row.reason !== "string") throw new Error("档位不匹配。");
+    return row;
+  });
+}
+
+function currentRevision() {
+  const group = groups.get(selected);
+  return group?.find(r => r.id === version) || group?.[0];
+}
+
+function refreshChoices() {
+  const rev = currentRevision();
+  if (rev) paintChoices(rev, $("detail"));
+  updateTray();
+}
+
+window.addEventListener("research-watch-denied", () => {
+  if (!state?.online) return;
+  state.watch_mode = "read";
+  checks.clear();
+  clearChoices(true);
+  refreshChoices();
+  connection("盯盘权限不可用，仍可查看研究和行情。请核对本机授权。");
+});
+
+// Inspect alternatives independently. Only an explicit review of the user's
+// selection can produce a confirmation plan or a same-target conflict.
+function inspectLevels() {
+  clearTimeout(inspectionTimer);
+  const token = ++inspection;
+  const rev = currentRevision();
+  const mode = watchMode();
+  if (mode === "read" || !rev || revisionIssue(rev) || tab !== "summary" || review ||
+      document.visibilityState !== "visible" || !$("focus").clientHeight) return;
+  const items = rev.levels.filter(level => !levelIssue(rev, level)).map(level => forHost({rev, level}));
+  if (!items.length) return;
+  inspectionTimer = setTimeout(async () => {
+    try {
+      const reply = await client.inspect(items);
+      if (token !== inspection) return;
+      let changed = false;
+      for (const entry of resultsFor(reply, items, mode)) {
+        const id = entry.revision + ":" + entry.key;
+        const old = checks.get(id);
+        if (old?.status !== entry.status || old?.reason !== entry.reason) changed = true;
+        checks.set(id, entry);
+      }
+      if (changed || $("detail").querySelector(".pick-hint button")) refreshChoices();
+    } catch {
+      if (token !== inspection) return;
+      const hint = $("detail").querySelector(".pick-hint");
+      if (hint) hint.replaceChildren("暂时无法核对盯盘状态。", action("重试", "text", inspectLevels));
+    }
+  }, 120);
+}
+
+function selectedReview() {
+  if (!choices.size || review || !state?.online) return;
+  inspection++;
+  clearTimeout(inspectionTimer);
+  const mode = watchMode();
+  const trial = mode === "trial";
+  const title = el("h2", "", "核对盯盘清单");
+  title.id = "review-title";
+  const list = el("div", "review-list");
+  const backButton = action("返回选档", "text", () => dialog.close());
+  const actions = el("div", "review-actions", backButton);
+  const notice = el("p", "review-note small", authorizeHint);
+  const dialog = el("dialog", "review", title, list, notice, actions);
+  dialog.setAttribute("aria-labelledby", title.id);
+  notice.setAttribute("aria-live", "polite");
+  let check = 0;
+  let sending = false;
+  const active = token => token === check && review === dialog && dialog.open && state?.online && mode === watchMode();
+
+  function draw(rows = [], done = false) {
+    list.replaceChildren();
+    Array.from(choices.values()).forEach(({rev, level}, i) => {
+      const price = (level.direction === "buy_below" ? "≤ " : "≥ ") + level.price + " " + rev.currency;
+      const row = el("div", "review-entry",
+        el("div", "", el("strong", "", rev.name),
+          el("p", "muted small", markets[rev.market] + " " + rev.code + " · " + level.label)),
+        el("strong", "", price));
+      if (!done) {
+        const remove = action("", "icon", () => {
+          choices.delete(choiceId(rev, level));
+          updateTray();
+          if (!choices.size) dialog.close();
+          else preview();
+        }, "close");
+        remove.setAttribute("aria-label", "移除 " + rev.name + " " + level.label);
+        row.append(remove);
+      }
+      row.append(el("p", "review-result small muted", "研究日 " + rev.as_of +
+        (rev.valid_until ? " · 有效至 " + rev.valid_until : " · 未设到期日")));
+      if (rows[i] && rows[i].status !== "ready") {
+        row.append(el("p", "review-result small " + (done ? "" : "warn"), rows[i].reason));
+      }
+      list.append(row);
+    });
+  }
+
+  async function preview() {
+    const token = ++check;
+    actions.replaceChildren(backButton);
+    draw();
+    if (mode === "read") return;
+    const items = Array.from(choices.values(), forHost);
+    notice.textContent = "正在核对最新版本与已有规则…";
+    try {
+      const reply = await client.preview(items);
+      if (!active(token)) return;
+      const statuses = resultsFor(reply, items, mode);
+      for (const result of statuses) {
+        if (result.status !== "duplicate") checks.set(result.revision + ":" + result.key, result);
+      }
+      refreshChoices();
+      if (statuses.some(item => item.status !== "ready") ||
+          typeof reply.plan !== "string" || !reply.plan) {
+        draw(statuses);
+        notice.textContent = "清单中有不可加入的档位。请移除后再核对，已有规则保持不变。";
+        return;
+      }
+      notice.textContent = (trial ? "隔离试用，仅新增到试用工作区。" : "仅新增正式盯盘，已有规则保持不变。") +
+        "到价提醒，缓冲 0%，每日一次。" + (trial ? "" : monitorHint);
+      actions.append(action(trial ? "确认加入试用" : "确认加入正式盯盘", "primary",
+        () => submit(items, reply.plan, token)));
+    } catch (error) {
+      if (!active(token)) return;
+      notice.textContent = error.status === 409 ? "研究记录已变化，请同步后重新选档。" :
+        "未能核对清单，尚未提交。";
+      actions.append(action("重新核对", "primary", preview));
+    }
+  }
+
+  async function submit(items, plan, token) {
+    if (sending || !active(token)) return;
+    sending = true;
+    for (const button of dialog.querySelectorAll("button")) button.disabled = true;
+    notice.textContent = "正在等待主机确认…";
+    try {
+      const reply = await client.add(items, plan);
+      if (!active(token)) return;
+      const statuses = resultsFor(reply, items, mode);
+      if (typeof reply.receipt !== "string" || !reply.receipt.trim() || typeof reply.replayed !== "boolean" ||
+          statuses.some(item => !["added", "exists"].includes(item.status))) throw new Error("未取得有效回执。");
+      draw(statuses, true);
+      const added = statuses.filter(item => item.status === "added").length;
+      title.textContent = reply.replayed ? "已核对原回执" : "已新增 " + added + " 档" + (trial ? "（试用）" : "");
+      notice.textContent = trial ? "试用完成。正式盯盘保持不变。" : monitorHint;
+      for (const row of statuses) {
+        checks.set(row.revision + ":" + row.key, {...row, status: "exists"});
+      }
+      choices.clear();
+      refreshChoices();
+      const done = action("完成", "primary", () => dialog.close());
+      actions.replaceChildren(done);
+      done.focus();
+    } catch (error) {
+      if (!active(token)) return;
+      check++; // A failed plan cannot be submitted a second time.
+      actions.replaceChildren(backButton, action("重新核对", "primary", preview));
+      notice.textContent = error.status === 409 ? "研究版本或盯盘状态已变化，请重新核对清单。" :
+        "暂未收到确定回执。请先核对盯盘状态。";
+      for (const button of dialog.querySelectorAll("button")) button.disabled = false;
+    } finally {
+      sending = false;
+    }
+  }
+  dialog.addEventListener("cancel", event => { if (sending) event.preventDefault(); });
+  dialog.addEventListener("close", () => {
+    if (review === dialog) {
+      review = null;
+      inspectLevels();
+    }
+    dialog.remove();
+  }, {once: true});
+  document.body.append(dialog);
+  review = dialog;
+  dialog.showModal();
+  backButton.focus();
+  preview();
 }
 
 function levels(rev) {
   const section = el("section", "block", el("h3", "", "复核价位"));
   if (!rev.levels.length) section.append(el("p", "muted", "本版未列出价位。"));
+  else {
+    const basis = groups.get(key(rev))[0] === rev ? "最新价" : "当期卖一";
+    section.append(el("p", "small muted", "距目标 = （" + basis + " − 目标价）÷ 目标价"));
+    section.append(el("p", "small muted pick-hint"));
+  }
   for (const level of rev.levels) {
     const description = el("div", "descriptor", el("strong", "", level.label || roles[level.role]));
     if (level.note) description.append(el("p", "small muted", level.note));
+    const movement = el("div", "distance", el("span", ""), el("span", ""));
+    paintDistance(movement, rev, level);
     const item = el("div", "level",
       el("span", "tag " + level.role, roles[level.role]),
       description, el("span", "amount", level.direction === "buy_below" ? "≤ " : "≥ ",
-        el("strong", "", level.price)));
+        el("strong", "", level.price)), movement, el("div", "pick-slot"));
     if (level.source) {
       const {file, row, column, position} = level.source;
       item.append(el("details", "citation small", el("summary", "", "查看出处"),
@@ -185,6 +743,7 @@ function levels(rev) {
     }
     section.append(item);
   }
+  paintChoices(rev, section);
   section.append(el("p", "caption muted", "价位用于复核研究假设，不构成交易建议。"));
   return section;
 }
@@ -293,6 +852,8 @@ function tabs(group, rev) {
   function refresh() {
     for (const control of controls.children) control.setAttribute("aria-pressed", String(control.value === tab));
     body.replaceChildren(panels.find(panel => panel[0] === tab)[2]());
+    updateTray();
+    inspectLevels();
   }
   for (const [name, title] of panels) {
     const button = action(title, "", () => {
@@ -339,10 +900,19 @@ function renderDetail(reset) {
       action("返回最新版", "text", () => switchVersion(null))));
   }
   detail.append(head, summary(rev), tabs(group, rev));
+  updateTray();
 }
 
+$("clear-choices").addEventListener("click", () => {
+  choices.clear();
+  updateTray();
+});
+$("review-choices").addEventListener("click", selectedReview);
 $("search").addEventListener("input", () => renderList(true));
 $("sort").addEventListener("change", () => renderList(true));
+$("items").addEventListener("scroll", () => scheduleQuotes(), {passive: true});
+window.addEventListener("resize", () => scheduleQuotes());
+window.matchMedia("(max-width: 47.5rem)").addEventListener("change", inspectLevels);
 for (const button of $("markets").children) {
   button.addEventListener("click", () => setMarket(button.value));
 }
@@ -473,6 +1043,9 @@ function message(id, text = "") {
 
 function lock(error = "") {
   generation++;
+  resetQuotes();
+  clearChoices();
+  checks.clear();
   if (reader) {
     reader.close();
     reader.remove();
@@ -499,7 +1072,8 @@ function lock(error = "") {
   $("workspace").classList.remove("reading");
   $("items").replaceChildren();
   $("detail").replaceChildren();
-  for (const id of ["count", "signal", "stamp", "device-name", "device-status", "device-stamp"]) $(id).textContent = "";
+  for (const id of ["count", "signal", "stamp", "device-name", "device-id", "device-status",
+    "device-stamp", "watch-role", "watch-help", "market-note"]) $(id).textContent = "";
   message("notice");
   message("activity");
   message("device-activity");
@@ -549,11 +1123,22 @@ function connection(error = "") {
   $("signal").textContent = $("device-status").textContent = signal;
   $("signal").classList.toggle("offline", !state.online);
   $("device-name").textContent = state.label || "此设备";
+  $("device-id").textContent = state.device?.slice(0, 8) || "—";
+  $("watch-role").textContent = state.online ? scopes[watchMode()] : "等待联网核对";
+  message("watch-help", state.online && watchMode() === "read" ? authorizeHint : "");
   $("device-stamp").textContent = state.syncedAt ? timestamp(state.syncedAt) + "（北京时间）" : "尚未同步";
   $("stamp").textContent = state.syncedAt ? "上次同步 " + timestamp(state.syncedAt) : "尚未同步";
   $("offline").checked = state.keep;
   const offline = state.keep ? "正在查看离线副本" : "主机暂不可用";
   message("notice", error || (state.online ? "" : offline + " · " + $("stamp").textContent));
+  if (!state.online) {
+    clearChoices();
+    checks.clear();
+    refreshChoices();
+    resetQuotes();
+    refreshPrices();
+    startRanking();
+  } else scheduleQuotes();
 }
 
 function show(result) {
@@ -564,7 +1149,10 @@ function show(result) {
   }
   // Successful refreshes with unchanged immutable revisions must not replace
   // focused controls, report content, or a scrolled detail pane.
-  const changed = !state || state.revisions.length !== result.revisions.length ||
+  const reconnect = !state?.online;
+  const previousMode = watchMode();
+  const changed = !state || state.device !== result.device || state.library !== result.library ||
+    state.revisions.length !== result.revisions.length ||
     result.revisions.some((rev, i) => rev.id !== state.revisions[i].id);
   if (retry) {
     retry = "";
@@ -577,8 +1165,20 @@ function show(result) {
   $("desk").hidden = false;
   connection();
   if (changed) {
+    if (choices.size) message("notice", "研究版本已更新，原清单已清空，请重新选档。");
+    clearChoices();
+    checks.clear();
+    resetQuotes();
     groups = groupRevisions(state.revisions);
     renderList();
+  } else if (reconnect || previousMode !== watchMode()) {
+    clearChoices(previousMode === "read" && watchMode() !== "read");
+    checks.clear();
+    refreshChoices();
+    inspectLevels();
+    if (reconnect) startRanking();
+  } else if (pending === "sync") {
+    inspectLevels();
   }
 }
 
@@ -633,7 +1233,14 @@ $("exit").addEventListener("click", () => {
   $("device").showModal();
   confirmExit(true);
 });
-$("refresh").addEventListener("click", sync);
+$("refresh").addEventListener("click", () => {
+  quoteEpoch++;
+  fetching = false;
+  clearTimeout(quoteTimer);
+  for (const quote of quotes.values()) quote.next = 0;
+  startRanking();
+  sync();
+});
 $("settings").addEventListener("click", () => {
   confirmExit(false);
   $("device").showModal();
@@ -670,7 +1277,12 @@ window.addEventListener("research-copy-changed", event => {
   if (pending) resync = true;
   else sync();
 });
-window.addEventListener("pageshow", event => { if (event.persisted) sync(); });
+window.addEventListener("pageshow", event => {
+  if (event.persisted) {
+    expireQuotes();
+    sync();
+  }
+});
 setInterval(() => {
   if (document.visibilityState === "visible" && navigator.onLine && Date.now() - lastRefresh >= 120000) sync();
 }, 30000);
@@ -681,6 +1293,9 @@ window.addEventListener("offline", () => {
   }
 });
 document.addEventListener("visibilitychange", () => {
+  expireQuotes();
+  scheduleQuotes();
+  inspectLevels();
   if (document.visibilityState === "visible" && Date.now() - lastRefresh >= 120000) sync();
 });
 run("restore", () => client.restore());
