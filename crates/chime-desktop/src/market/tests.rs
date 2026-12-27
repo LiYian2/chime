@@ -1169,3 +1169,101 @@ fn failed_batches_still_retry_within_the_final_print_window() {
         assert_eq!(next, Some(m.next));
     }
 }
+
+#[test]
+fn premarket_history_is_deduplicated_local_only_and_never_creates_a_live_price() {
+    use crate::briefing::{report, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let now = at() - 50 * MINUTE;
+    let mut d = Profile::local(dir.path().to_owned()).open(now).unwrap();
+    seed(&mut d).unwrap();
+    let mut m = Market::new(dir.path());
+    let previous = crate::exchange::shanghai(now - 3 * DAY).unwrap().date();
+    let (day, missing) = m.reference_request(&d, now).unwrap();
+    assert_eq!(day, previous);
+    assert_eq!(missing, ["sh510300"]);
+    let data = d.data().clone();
+    m.save_references(
+        &d,
+        now,
+        day,
+        vec![("sh510300".into(), 3.91), ("sz000001".into(), 9.)],
+    )
+    .unwrap();
+    assert_eq!(d.data(), &data);
+    assert!(d.quotes.is_empty());
+    assert!(m.book.pending.is_empty());
+    assert_eq!(m.close_on("sz000001", day), None);
+    assert!(m.reference_request(&d, now).is_none());
+    let mut reopened = Market::new(dir.path());
+    assert_eq!(
+        report(&d, &reopened, Slot::Morning, now)
+            .unwrap()
+            .near
+            .len(),
+        2
+    );
+    assert_eq!(reopened.close_on("sh510300", day), Some(3.91));
+    // Unexpected data must not overwrite the saved reference for this day.
+    reopened
+        .save_references(&d, now, day, vec![("sh510300".into(), 4.3)])
+        .unwrap();
+    assert_eq!(reopened.close_on("sh510300", day), Some(3.91));
+    let mut fresh = Market::new(&dir.path().join("other"));
+    d.update(|w| {
+        w.preferences.market_paused = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(fresh.reference_request(&d, now).is_none());
+    fresh
+        .save_references(&d, now, day, vec![("sh510300".into(), 3.91)])
+        .unwrap();
+    assert!(fresh.close_on("sh510300", day).is_none());
+    d.update(|w| {
+        w.preferences.market_paused = false;
+        Ok(())
+    })
+    .unwrap();
+    fresh
+        .save_references(
+            &d,
+            now,
+            day.pred_opt().unwrap(),
+            vec![("sh510300".into(), 3.91)],
+        )
+        .unwrap();
+    assert!(fresh
+        .close_on("sh510300", day.pred_opt().unwrap())
+        .is_none());
+    assert!(fresh.reference_request(&d, at()).is_none());
+}
+
+#[test]
+#[ignore = "One public historical ETF daily bar over HTTPS, temporary workspace only"]
+fn historical_reference_from_provider() {
+    use crate::briefing::{report, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let now = at() - 51 * MINUTE;
+    let mut d = Profile::local(dir.path().to_owned()).open(now).unwrap();
+    seed(&mut d).unwrap();
+    let before = std::fs::read(d.path()).unwrap();
+    let mut m = Market::new(dir.path());
+    let (tx, rx) = mpsc::channel();
+    m.request_reference(
+        &d,
+        now,
+        Waker::new(move || {
+            let _ = tx.send(());
+        }),
+    );
+    rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+    m.poll_reference(&d, now + 5_000).unwrap();
+    let prior = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+    assert!((m.close_on("sh510300", prior).expect("actual daily bar") - 3.978).abs() < 1e-6);
+    let digest = report(&d, &m, Slot::Morning, now + MINUTE).unwrap();
+    assert_eq!(digest.missing, 0);
+    assert_eq!(digest.near.len(), 1);
+    assert!(d.quotes.is_empty() && m.book.pending.is_empty());
+    assert_eq!(std::fs::read(d.path()).unwrap(), before);
+}

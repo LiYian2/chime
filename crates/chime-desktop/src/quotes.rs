@@ -1,6 +1,6 @@
 //! Blocking A-share snapshots. The caller separately checks the exchange
 //! session and freshness before an observed quote can trigger an alert.
-use chrono::{FixedOffset, NaiveDateTime};
+use chrono::{FixedOffset, NaiveDate, NaiveDateTime};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -209,17 +209,56 @@ fn fetch_with(
         .collect())
 }
 
+/// Historical bars and live ticks must remain different types. In particular,
+/// a provider's last update time after 15:00 is not an exchange print time.
+pub(crate) fn fetch_close(symbol: &str, day: NaiveDate) -> Option<f64> {
+    if !symbol_ok(symbol) {
+        return None;
+    }
+    let url = format!(
+        "https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},day,{day},{day},1"
+    );
+    let raw = get(&url, "https://gu.qq.com/").ok()?;
+    daily_price(&raw, symbol, day)
+}
+
+fn daily_price(raw: &[u8], symbol: &str, day: NaiveDate) -> Option<f64> {
+    let data: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if data["code"].as_i64() != Some(0) {
+        return None;
+    }
+    // Only the unadjusted day array, never qfqday or hfqday.
+    let date = day.to_string();
+    let mut rows = data["data"][symbol]["day"]
+        .as_array()?
+        .iter()
+        .filter(|r| r[0].as_str() == Some(&date));
+    let row = rows.next()?.as_array()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    let field = |index: usize| positive(row.get(index)?.as_str()?);
+    let (open, close, high, low) = (field(1)?, field(2)?, field(3)?, field(4)?);
+    field(5)?; // reported volume, reject suspended or empty days
+    let range = low..=high;
+    (range.contains(&open) && range.contains(&close)).then_some(close)
+}
+
 fn request(provider: Provider, symbols: &[&str]) -> Result<Vec<u8>, &'static str> {
+    let (url, referer) = match provider {
+        Provider::Tencent => ("https://qt.gtimg.cn/q=", "https://gu.qq.com/"),
+        Provider::Sina => ("https://hq.sinajs.cn/list=", "https://finance.sina.com.cn/"),
+    };
+    get(&format!("{url}{}", symbols.join(",")), referer)
+}
+
+fn get(url: &str, referer: &str) -> Result<Vec<u8>, &'static str> {
     const LIMIT: usize = 128 * 1024;
     const FAILED: &str = "行情连接失败，请检查网络或稍后重试";
     const OVERSIZE: &str = "行情响应过大";
     if !cfg!(unix) {
         return Err("当前系统暂不支持行情查询");
     }
-    let (url, referer) = match provider {
-        Provider::Tencent => ("https://qt.gtimg.cn/q=", "https://gu.qq.com/"),
-        Provider::Sina => ("https://hq.sinajs.cn/list=", "https://finance.sina.com.cn/"),
-    };
     let mut child = Command::new("/usr/bin/curl")
         // -q must come first. Never use an implicit curlrc or follow redirects.
         .args([
@@ -239,7 +278,7 @@ fn request(provider: Provider, symbols: &[&str]) -> Result<Vec<u8>, &'static str
             "--referer",
             referer,
             "--url",
-            &format!("{url}{}", symbols.join(",")),
+            url,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -569,5 +608,50 @@ mod tests {
                 source: "tencent".into(),
             }])
         );
+    }
+}
+
+#[cfg(test)]
+mod daily_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use serde_json::json;
+    #[test]
+    fn only_an_unadjusted_daily_bar_for_the_requested_date_and_symbol_can_fill_a_close() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let row = json!([
+            "2026-12-25",
+            "4.002",
+            "3.978",
+            "4.026",
+            "3.978",
+            "9364673.000"
+        ]);
+        let base = json!({"code":0,"data":{"sh510300":{"day":[["2026-12-24"],row],"qfqday":[["2026-12-25","4.001","3.977"]]}}});
+        let parse =
+            |x: &serde_json::Value| daily_price(&serde_json::to_vec(x).unwrap(), "sh510300", day);
+        assert_eq!(parse(&base), Some(3.978));
+        for (i, v) in [
+            (0, "2026-12-24"),
+            (0, "2026-12-28"),
+            (1, "4.099"),
+            (2, "3.000"),
+            (2, "NaN"),
+            (3, "3.001"),
+            (4, "4.010"),
+            (5, "0"),
+        ] {
+            let mut bad = base.clone();
+            bad["data"]["sh510300"]["day"][1][i] = json!(v);
+            assert!(parse(&bad).is_none(), "{bad}");
+        }
+        for bad in [
+            json!({"code":1,"data":{"sh510300":{"day":[row]}}}),
+            json!({"code":0,"data":{"sh510300":{"qfqday":[row]}}}),
+            json!({"code":0,"data":{"sz159915":{"day":[row]}}}),
+            json!({"code":0,"data":{"sh510300":{"day":[row,row]}}}),
+        ] {
+            assert_eq!(parse(&bad), None);
+        }
     }
 }

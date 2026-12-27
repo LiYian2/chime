@@ -9,6 +9,7 @@ use crate::{
 };
 use chime_core::{format_price, PriceReview, PriceSignal, PriceStage, StockAlertRecord as Rule};
 mod closes;
+mod reference;
 use closes::Closes;
 use cpui::Waker;
 use std::{
@@ -393,6 +394,7 @@ pub struct Market {
     pub session: Result<Calendar, String>,
     book: Book,
     worker: Option<Mailbox>,
+    reference: Option<reference::Job>,
     watch: Vec<String>,
     known_revision: Option<usize>,
     expires: Option<i64>,
@@ -414,6 +416,7 @@ impl Market {
                 ..Default::default()
             },
             worker: None,
+            reference: None,
             watch: Vec::new(),
             known_revision: None,
             expires: None,

@@ -70,6 +70,9 @@ impl Chime {
         if now < self.briefs.retry {
             return Some(self.briefs.retry);
         }
+        if let Err(e) = self.market.poll_reference(&self.desk, now) {
+            self.panel.error(e);
+        }
         let role = self.background.market_role(&self.desk, now);
         let plan = match self
             .briefs
@@ -86,8 +89,8 @@ impl Chime {
         if plan.request_sync {
             self.background.refresh()
         }
-        if plan.fetch_reference && !self.market.loading() {
-            self.market.refresh()
+        if plan.fetch_reference {
+            self.market.request_reference(&self.desk, now, app.waker())
         }
         if let Some(msg) = plan.message {
             if self.desk.data().preferences.notifications {

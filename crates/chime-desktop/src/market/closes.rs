@@ -1,4 +1,4 @@
-//! Only the two latest observed final prints per watched symbol. This file
+//! Only the two latest verified daily closes per watched symbol. This file
 //! never enters the journal. Missing prices or calendar years fail closed.
 use super::{Calendar, Quote};
 use crate::exchange::shanghai;
@@ -39,8 +39,11 @@ impl Closes {
     }
     pub(super) fn remember(&mut self, q: &Quote) {
         let Some(at) = shanghai(q.at_ms) else { return };
-        let series = self.prices.entry(q.symbol.clone()).or_default();
-        self.dirty |= series.insert(at.date().to_string(), q.price) != Some(q.price);
+        self.store(q.symbol.clone(), at.date(), q.price);
+    }
+    pub(super) fn store(&mut self, symbol: String, day: NaiveDate, price: f64) {
+        let series = self.prices.entry(symbol).or_default();
+        self.dirty |= series.insert(day.to_string(), price) != Some(price);
         while series.len() > 2 {
             series.pop_first();
         }
