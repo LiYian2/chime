@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import json
 import re
 import signal
 import socket
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import gateway
 from .access import SESSION_SECONDS, Devices
 from .catalog import Catalog, encode
 from .storage import private_file
@@ -62,7 +64,25 @@ def response(data):
     return reply
 
 
-def application(catalog: Catalog, devices: Devices, *, host: str, network: str):
+def strict_json(raw):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("请求字段重复")
+        return fields
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def application(
+    catalog: Catalog,
+    devices: Devices,
+    *,
+    host: str,
+    network: str,
+    quote_binary: Path | None = None,
+    watch_socket: Path | None = None,
+):
     if not catalog.readonly:
         raise ValueError("网页进程必须以只读方式打开研究库")
     subnet = ipaddress.ip_network(network)
@@ -80,6 +100,11 @@ def application(catalog: Catalog, devices: Devices, *, host: str, network: str):
     assets["sw.js"] = assets["sw.js"].replace(b"__ASSET_VERSION__", version.encode())
     attempts = {}
     capacity = asyncio.Semaphore(6)
+    quotes = None
+    if quote_binary:
+        from .quotes import QuoteFeed
+
+        quotes = QuoteFeed(catalog, quote_binary)
 
     @web.middleware
     async def boundary(request, handler):
@@ -138,7 +163,7 @@ def application(catalog: Catalog, devices: Devices, *, host: str, network: str):
             return error(429)
         queue.append(now)
         try:
-            obj = await request.json()
+            obj = await request.json(loads=strict_json)
         except (ValueError, LookupError):
             return error(400)
         if not isinstance(obj, dict) or obj.keys() != {"code"}:
@@ -195,7 +220,50 @@ def application(catalog: Catalog, devices: Devices, *, host: str, network: str):
             feed = await asyncio.to_thread(catalog.feed, **params)
         except ValueError:
             return error(409)
-        return response({**feed, **who})
+        mode = "read"
+        if watch_socket:
+            status, body = await gateway.request(
+                watch_socket, "mode", request.cookies.get(COOKIE), {}
+            )
+            if status == 401:
+                return error(401)
+            if status == 200 and body.get("mode") in ("add", "trial"):
+                mode = body["mode"]
+        return response({**feed, **who, "watch_mode": mode})
+
+    async def prices(request):
+        if not await identity(request):
+            return error(401)
+        if quotes is None:
+            return error(503)
+        try:
+            data = await request.json(loads=strict_json)
+            if not isinstance(data, dict) or data.keys() != {"symbols"}:
+                return error(400)
+            feed = await quotes.read(data["symbols"])
+        except (ValueError, LookupError):
+            return error(400)
+        if not await identity(request):
+            return error(401)
+        return response(feed)
+
+    async def watch(request):
+        if not await identity(request):
+            return error(401)
+        if not watch_socket:
+            return error(403)
+        op = request.match_info["op"]
+        try:
+            data = await request.clone(client_max_size=8192).json(loads=strict_json)
+        except (ValueError, LookupError, RecursionError):
+            return error(400)
+        expected_keys = {"items", "plan"} if op == "add" else {"items"}
+        if not isinstance(data, dict) or data.keys() != expected_keys:
+            return error(400)
+        status, body = await gateway.request(
+            watch_socket, op, request.cookies.get(COOKIE), data
+        )
+        return response(body) if status == 200 else error(status)
 
     async def report(request):
         if not await identity(request):
@@ -220,6 +288,8 @@ def application(catalog: Catalog, devices: Devices, *, host: str, network: str):
     app.router.add_post("/api/pair", pair)
     app.router.add_post("/api/logout", logout)
     app.router.add_get("/api/sync", sync)
+    app.router.add_post("/api/quotes", prices)
+    app.router.add_post("/api/watch/{op:inspect|preview|add}", watch)
     app.router.add_get("/api/reports/{digest:[0-9a-f]{64}}", report)
     app.router.add_get("/", asset)
     app.router.add_get("/{asset}", asset)
@@ -253,7 +323,19 @@ async def _listen(app, sock, context, interface, original_index):
         loop.remove_signal_handler(signal.SIGTERM)
 
 
-def serve(catalog, devices, *, bind, port, network, interface, cert: Path, key: Path):
+def serve(
+    catalog,
+    devices,
+    *,
+    bind,
+    port,
+    network,
+    interface,
+    cert: Path,
+    key: Path,
+    quote_binary=None,
+    watch_socket=None,
+):
     ip = ipaddress.IPv4Address(bind)
     if (
         ip not in ipaddress.ip_network(network)
@@ -264,7 +346,14 @@ def serve(catalog, devices, *, bind, port, network, interface, cert: Path, key: 
     ):
         raise ValueError("请为监听端指定有效的网卡、网段和地址")
     original_index = socket.if_nametoindex(interface)
-    app = application(catalog, devices, host=f"{ip}:{port}", network=network)
+    app = application(
+        catalog,
+        devices,
+        host=f"{ip}:{port}",
+        network=network,
+        quote_binary=quote_binary,
+        watch_socket=watch_socket,
+    )
     private_file(key)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

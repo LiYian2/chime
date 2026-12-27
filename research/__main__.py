@@ -59,7 +59,19 @@ def parser():
     pair.add_argument("label")
     pair.add_argument("--code-only", action="store_true", help="仅在当前终端输出配对码")
     sub("revoke", help="撤销该设备授权或作废未使用的配对码").add_argument("device")
+    sub("watch-devices", help="列出已配对的浏览器和盯盘新增权限")
+    sub("watch-grant", help="仅允许此设备确认新增档位").add_argument("device")
+    sub("watch-revoke", help="撤销新增权限，保留查看行情和研究的权限").add_argument(
+        "device"
+    )
+    sub("watch-audit", help="核对新增权限的授权和撤销记录")
     serve = sub("serve", help="仅在指定 Linux 网卡和私有 IPv4 地址上启动只读 HTTPS")
+    serve.add_argument("--quote-binary", type=Path, help="可选的只读 Chime 行情命令")
+    serve.add_argument("--watch-socket", type=Path, help="可选的仅新增本机通道")
+    gateway = sub("watch-serve", help="在私有 Unix 套接字处理经授权的盯盘预览和新增")
+    gateway.add_argument("--mode", choices=("trial", "add"), required=True)
+    for name in ("socket", "binary", "profile"):
+        gateway.add_argument("--" + name, type=Path, required=True)
     for field in ["bind", "interface", "network"]:
         serve.add_argument("--" + field, required=True)
     serve.add_argument("--port", type=int, default=8443)
@@ -78,6 +90,10 @@ def _date(timestamp):
 
 def execute(args):
     path = args.data / "catalog.sqlite3"
+    # Keep host decisions out of the web process's writable directory.
+    rights_path = (
+        HOME.parent / "authority" if args.data == HOME else args.data
+    ) / "watch.sqlite3"
 
     def access():
         return Devices(args.data / "access.sqlite3")
@@ -97,6 +113,15 @@ def execute(args):
         return devices
     if args.cmd == "revoke":
         return {"revoked": access().revoke(args.device)}
+    if args.cmd in {"watch-grant", "watch-revoke", "watch-devices", "watch-audit"}:
+        from .rights import Rights
+
+        rights = Rights(rights_path)
+        if args.cmd == "watch-audit":
+            return rights.events()
+        if args.cmd == "watch-devices":
+            return rights.devices(access())
+        return rights.change(access(), args.device, grant=args.cmd == "watch-grant")
     if args.cmd == "publish":
         from .importer import load_batch
 
@@ -114,6 +139,17 @@ def execute(args):
         )
 
     catalog = Catalog(path, readonly=True)
+    if args.cmd == "watch-serve":
+        from . import gateway
+        from .rights import Rights
+        from .watch import Watch
+
+        return gateway.serve(
+            args.socket,
+            Devices(args.data / "access.sqlite3", readonly=True),
+            Rights(rights_path, readonly=True),
+            Watch(catalog, args.binary, args.profile, args.mode),
+        )
     if args.cmd == "verify":
         return catalog.verify()
     if args.cmd == "backup":
@@ -137,6 +173,8 @@ def execute(args):
             interface=args.interface,
             cert=args.cert,
             key=args.key,
+            quote_binary=args.quote_binary,
+            watch_socket=args.watch_socket,
         )
     history = catalog.history(args.market, args.code)
     if args.cmd == "history":
@@ -154,7 +192,7 @@ def execute(args):
         return {
             "revision": latest["id"],
             "as_of": latest["as_of"],
-            "params": bridge.preview(latest, args.key),
+            "params": bridge.preview(latest, args.key, hong_kong=True),
         }
     return bridge.publish(
         latest,
@@ -162,6 +200,7 @@ def execute(args):
         binary=args.binary,
         profile=args.profile,
         expected_revision=args.revision,
+        hong_kong=True,
     )
 
 

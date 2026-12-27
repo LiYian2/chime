@@ -39,6 +39,46 @@ def revision(**changes):
 
 
 class Preview(unittest.TestCase):
+    def test_hkd_monitoring_excludes_both_usd_ranges_but_keeps_neighboring_codes(self):
+        for code in ("09000", "09234", "09599", "09700", "09800", "09849"):
+            row = revision(market="XHKG", code=code, currency="HKD")
+            self.assertIs(bridge.is_hk_code(code), False)
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                bridge.preview(row, "buy1", hong_kong=True)
+        for code in ("00001", "08999", "09600", "09699", "09850", "09999"):
+            with self.subTest(code=code):
+                self.assertIs(bridge.is_hk_code(code), True)
+                row = revision(market="XHKG", code=code, currency="HKD")
+                params = bridge.preview(row, "buy1", hong_kong=True)
+                self.assertEqual(params["market_symbol"], "hk" + code)
+        for invalid in ("00000", "700", "000700", "８００００", "80700", None, 700):
+            self.assertIs(bridge.is_hk_code(invalid), False)
+
+    def test_hong_kong_quotes_require_explicit_support_and_preserve_five_digits(self):
+        row = revision(market="XHKG", code="00700", currency="HKD")
+        with self.assertRaises(ValueError):
+            bridge.preview(row, "buy1")
+        params = bridge.preview(row, "buy1", hong_kong=True)
+        self.assertEqual(params["market_symbol"], "hk00700")
+        self.assertEqual(params["code"], "00700")
+        self.assertEqual(params["target_price"], 3.921)
+        for override in (
+            {"code": "00000"},
+            {"code": "80700"},
+            {"code": "90700"},
+            {"code": "10700"},
+            {"code": "700"},
+            {"code": "000700"},
+            {"code": "００７００"},
+            {"currency": "CNY"},
+            {"market": "XSHE"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                bridge.preview({**row, **override}, "buy1", hong_kong=True)
+        row["levels"][0]["price"] = "3.9211"
+        with self.assertRaises(ValueError):
+            bridge.preview(row, "buy1", hong_kong=True)
+
     def test_selected_level_is_stable_and_contains_no_research_text(self):
         initial = revision()
         params = bridge.preview(initial, "buy1")

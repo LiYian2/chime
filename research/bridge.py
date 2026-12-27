@@ -20,10 +20,20 @@ _MARKETS = {
 }
 
 
+def is_hk_code(code: object) -> bool:
+    """Recognize supported HKD stock codes, excluding HKEX USD counter ranges."""
+    return (
+        isinstance(code, str)
+        and re.fullmatch("0[0-9]{4}", code) is not None
+        and code != "00000"
+        and not ("09000" <= code <= "09599" or "09700" <= code <= "09849")
+    )
+
+
 def _price(raw: str, code: str) -> float:
     if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,8})?", raw):
         raise ValueError("请输入十进制目标价")
-    precision = 3 if code.startswith(_SH_FUNDS + _SZ_FUNDS) else 2
+    precision = 3 if len(code) == 5 or code.startswith(_SH_FUNDS + _SZ_FUNDS) else 2
     price = float(raw)
     if (
         price <= 0
@@ -48,7 +58,7 @@ def _expiry(raw: str | None) -> int | None:
     return int(day.timestamp() + 86400) * 1000
 
 
-def preview(revision: dict, key: str) -> dict:
+def preview(revision: dict, key: str, *, hong_kong: bool = False) -> dict:
     """Return price.add parameters with opaque references and no report text."""
     if (
         not isinstance(revision, dict)
@@ -81,6 +91,13 @@ def preview(revision: dict, key: str) -> dict:
         raise ValueError("当前档位不支持创建盯盘规则")
     market, code = revision.get("market"), revision.get("code")
     if (
+        hong_kong is True
+        and market == "XHKG"
+        and revision.get("currency") == "HKD"
+        and is_hk_code(code)
+    ):
+        prefix = "hk"
+    elif (
         revision.get("currency") != "CNY"
         or not isinstance(market, str)
         or market not in _MARKETS
@@ -90,12 +107,14 @@ def preview(revision: dict, key: str) -> dict:
         or not code.startswith(_MARKETS[market][1])
     ):
         raise ValueError("不支持此交易所、证券代码或币种")
+    else:
+        prefix = _MARKETS[market][0]
     identifier = uuid5(NAMESPACE_URL, f"chime:research:{market}:{code}:{key}")
     return {
         "id": f"research-{identifier}",
         "analysis_source": "research:" + revision["id"],
         "code": code,
-        "market_symbol": _MARKETS[market][0] + code,
+        "market_symbol": prefix + code,
         "direction": level["direction"],
         "target_price": _price(level.get("price"), code),
         "buffer_percent": 0,
@@ -103,7 +122,7 @@ def preview(revision: dict, key: str) -> dict:
     }
 
 
-def _prepare_profile(profile: Path) -> Path:
+def _prepare_profile(profile: Path, *, initialize: bool = True) -> Path:
     if (
         not isinstance(profile, Path)
         or not profile.is_absolute()
@@ -122,12 +141,13 @@ def _prepare_profile(profile: Path) -> Path:
             excluded.append(Path(os.environ[name]))
     if any(profile.is_relative_to(path.resolve()) for path in excluded):
         raise ValueError("禁止将正式工作区或同步目录用于试跑")
-    profile.mkdir(mode=0o700, exist_ok=True)
+    if initialize:
+        profile.mkdir(mode=0o700, exist_ok=True)
     info = profile.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("试跑目录必须为当前用户独占")
     marker = profile / ".research-simulation"
-    if not any(profile.iterdir()):
+    if initialize and not any(profile.iterdir()):
         marker.touch(mode=0o600, exist_ok=False)
     allowed = {marker.name, "workspace.json", ".chime-writer.lock"}
     for child in profile.iterdir():
@@ -206,10 +226,16 @@ def _call(binary: Path, profile: Path, action: str, params: dict, **metadata) ->
 
 
 def publish(
-    revision: dict, key: str, *, binary: Path, profile: Path, expected_revision: str
+    revision: dict,
+    key: str,
+    *,
+    binary: Path,
+    profile: Path,
+    expected_revision: str,
+    hong_kong: bool = False,
 ) -> dict:
     """Create once in a separate local-only test profile; never update a rule."""
-    params = preview(revision, key)
+    params = preview(revision, key, hong_kong=hong_kong)
     if expected_revision != revision["id"]:
         raise ValueError("研究版本已变更，请重新预览")
     try:

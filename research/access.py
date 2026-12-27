@@ -6,6 +6,7 @@ import hashlib
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -36,8 +37,8 @@ def _time(now):
 
 
 class Devices(Store):
-    def __init__(self, path: Path):
-        super().__init__(path, readonly=False, schema=SCHEMA, app_id=0x43524131)
+    def __init__(self, path: Path, *, readonly=False):
+        super().__init__(path, readonly=readonly, schema=SCHEMA, app_id=0x43524131)
 
     def invite(self, label, *, now=None):
         when = _time(now)
@@ -90,16 +91,27 @@ class Devices(Store):
         return dict(row, token=token)
 
     def authenticate(self, token, *, now=None):
+        with self.reader(token, now=now) as who:
+            return who
+
+    @contextmanager
+    def reader(self, token, *, now=None, hold=False):
         if not isinstance(token, str) or not re.fullmatch("[a-zA-Z0-9_-]{43}", token):
-            return None
+            yield None
+            return
         when = _time(now)
         with self.connection() as db:
+            if hold and db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                raise ValueError("新增确认需要可锁定的设备表")
             row = db.execute(
-                """SELECT device,label FROM devices WHERE token=? AND expires>? AND paired<=?
+                """SELECT device,label,expires FROM devices WHERE token=? AND expires>? AND paired<=?
                            AND revoked IS NULL""",
                 (_hash(token), when, when),
             ).fetchone()
-            return dict(row) if row else None
+            if row is None or hold:
+                yield dict(row) if row else None
+            else:
+                yield {"device": row["device"], "label": row["label"]}
 
     def revoke(self, device, *, actor="host", now=None):
         when = _time(now)

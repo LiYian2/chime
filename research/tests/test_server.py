@@ -1,3 +1,5 @@
+import asyncio
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,9 +30,11 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.catalog = Catalog(catalog.path, readonly=True)
         self.client = await self.connect("127.0.0.1/32")
 
-    async def connect(self, network):
+    async def connect(self, network, **options):
         server = TestServer(
-            application(self.catalog, self.devices, host=HOST, network=network)
+            application(
+                self.catalog, self.devices, host=HOST, network=network, **options
+            )
         )
         client = TestClient(server)
         await client.start_server()
@@ -55,6 +59,60 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay.status, 401)
         self.device = invite["device"]
         return {**GET, "Cookie": COOKIE + "=" + cookie.value}
+
+    async def test_every_reader_can_view_current_market_prices_without_changing_their_library(
+        self,
+    ):
+        lib = Catalog(self.catalog.path)
+        r, o, docs = example(code="00386")
+        r.update(market="XHKG", currency="HKD")
+        plan = lib.publish([(r, o)], docs, actor="tester")
+        lib.publish([(r, o)], docs, actor="tester", confirm=plan["plan"])
+        before = self.catalog.feed()
+        # An executable stand-in for the external Chime command. Only a
+        # dedicated, read-only quote request may cross that process boundary.
+        binary = lib.path.parent / "chime"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            + """
+import sys,json,time
+req=json.load(sys.stdin)
+assert req=={"action":"price.quote","params":{"codes":["000001","00386"]}}
+assert sys.argv[1]=="--data-dir" and sys.argv[3:]==["cli","-","--defer-sync"]
+t=int(time.time()*1000)
+print(json.dumps(dict(ok=True,action='price.quote',changed=False,checked_at_ms=t, result=[
+ dict(symbol='sz000001',price=11.75,source='tencent',at_ms=t-2000,state='live',currency='CNY',fresh=True,valid_until_ms=t+88000),
+ dict(symbol='hk00386',price=4.645,source='sina',at_ms=t-900000,state='delayed',currency='HKD',fresh=False,valid_until_ms=None)
+])))
+"""
+        )
+        binary.chmod(0o700)
+        client = await self.connect("127.0.0.1/32", quote_binary=binary)
+        request = {"symbols": ["XSHE.000001", "XHKG.00386"]}
+
+        async def get(headers):
+            return await client.post(
+                "/api/quotes", headers={**POST, **headers}, json=request
+            )
+
+        self.assertEqual((await get({})).status, 401)
+        first = await self.login()
+        second = await self.login()
+        a, b = await asyncio.gather(get(first), get(second))
+        self.assertEqual((a.status, b.status), (200, 200))
+        self.assertEqual(a.headers["Cache-Control"], "no-store")
+        data = await a.json()
+        quotes = data["quotes"]
+        self.assertEqual(quotes, (await b.json())["quotes"])
+        self.assertEqual(quotes["XSHE.000001"]["price"], "11.75")
+        self.assertEqual(quotes["XHKG.00386"]["price"], "4.645")
+        self.assertEqual(quotes["XHKG.00386"]["state"], "delayed")
+        self.assertEqual(quotes["XSHE.000001"]["state"], "live")
+        self.assertNotIn("13.70", str(data))
+        self.assertEqual(self.catalog.feed(), before)
+        self.devices.revoke(self.device)
+        self.assertEqual((await get(second)).status, 401)
+        self.assertEqual((await get(first)).status, 200)
 
     async def test_reader_gets_only_public_projection_and_revocation_blocks_both_routes(
         self,
@@ -95,6 +153,72 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         for url in ("/api/sync", link):
             self.assertEqual((await self.client.get(url, headers=headers)).status, 401)
         self.assertEqual(self.catalog.feed()["head"], 1)
+
+    async def test_quotes_do_not_forward_foreign_counters_and_reject_non_catalog_requests(
+        self,
+    ):
+        writer = Catalog(self.catalog.path)
+        refs = []
+        for code in ("09000", "09849", "09600", "09850"):
+            record, origin, docs = example(code=code)
+            record.update(market="XHKG", currency="HKD")
+            refs.append((record, origin))
+        plan = writer.publish(refs, docs, actor="fixture")
+        writer.publish(refs, docs, actor="fixture", confirm=plan["plan"])
+        binary = writer.path.parent / "official-feed"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            + """
+import json,time,sys
+codes=json.load(sys.stdin)['params']['codes']
+assert codes==['09600','09850','000001']
+t=int(time.time()*1000)
+def tick(code,currency):
+    return dict(symbol='hk'+code,source='sina',price=3.40,currency=currency,at_ms=t-100,state='live',fresh=True,valid_until_ms=t+85000)
+print(json.dumps(dict(ok=True,action='price.quote',changed=False,result=[tick('09600','HKD'),tick('09850','USD')])))
+"""
+        )
+        binary.chmod(0o700)
+        client = await self.connect("127.0.0.1/32", quote_binary=binary)
+        headers = {**POST, **(await self.login())}
+
+        async def query(symbols):
+            return await client.post(
+                "/api/quotes", headers=headers, json={"symbols": symbols}
+            )
+
+        for symbols in (
+            None,
+            [],
+            ["XHKG.00700"],
+            ["XSHG.000001"],
+            ["XSHE.000001"] * 2,
+            [1],
+            ["XHKG.09600"] * 51,
+        ):
+            self.assertEqual((await query(symbols)).status, 400)
+        reply = await query(
+            ["XHKG.09000", "XHKG.09849", "XHKG.09600", "XHKG.09850", "XSHE.000001"]
+        )
+        rows = (await reply.json())["quotes"]
+        self.assertEqual(rows.pop("XHKG.09600")["price"], "3.400")
+        self.assertTrue(
+            all(v["price"] is None and v["state"] == "missing" for v in rows.values())
+        )
+
+    async def test_missing_quote_program_leaves_reports_and_sync_available(self):
+        missing = self.catalog.path.parent / "chime-not-installed"
+        client = await self.connect("127.0.0.1/32", quote_binary=missing)
+        headers = await self.login()
+        for path in ("/api/sync", "/api/reports/" + self.doc):
+            self.assertEqual((await client.get(path, headers=headers)).status, 200)
+        reply = await client.post(
+            "/api/quotes",
+            headers={**POST, **headers},
+            json={"symbols": ["XSHE.000001"]},
+        )
+        self.assertEqual(reply.status, 503)
+        self.assertNotIn(str(missing), await reply.text())
 
     async def test_interface_and_origin_scope_and_no_unbounded_attempts(self):
         foreign = await self.connect("10.20.30.0/24")

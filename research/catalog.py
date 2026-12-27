@@ -235,6 +235,13 @@ class Catalog(Store):
                 "recorded_at": now,
             }
 
+    def symbols(self):
+        with self.connection() as db:
+            return {
+                f"{r['market']}.{r['code']}"
+                for r in db.execute("SELECT market,code FROM instruments")
+            }
+
     def history(self, market, code):
         with self.connection() as db:
             rows = db.execute(

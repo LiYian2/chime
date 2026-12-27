@@ -1,0 +1,32 @@
+[Unit]
+Description=Chime additional price levels from explicitly authorized browsers
+ConditionPathExists=%h/.local/share/chime-research/store/catalog.sqlite3
+ConditionPathExists=%h/.local/share/chime-research/store/access.sqlite3
+ConditionPathExists=%h/.local/share/chime-research/authority/watch.sqlite3
+ConditionPathExists=%h/.local/share/chime/workspace.json
+ConditionFileIsExecutable=%h/.local/lib/chime/chime-desktop
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/chime-research/current
+RuntimeDirectory=chime-research-watch
+RuntimeDirectoryMode=0700
+ExecStart=%h/.local/share/chime-research/.venv/bin/python -BEs -m research watch-serve --socket %t/chime-research-watch/local.sock --binary %h/.local/lib/chime/chime-desktop --profile %h/.local/share/chime --mode add
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+# Chime's active desktop publishes its user-only IPC socket in /tmp.
+PrivateTmp=no
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/chime
+ReadOnlyPaths=-%h/.local/share/chime/links
+InaccessiblePaths=-%h/Documents -%h/.ssh -%h/.gnupg -%h/.config/chime-research -%h/.local/share/chime-research/backups
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=default.target

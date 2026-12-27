@@ -2,12 +2,14 @@
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from research.__main__ import main
+from research.access import Devices
 from research.tests.test_importer import source
 
 
@@ -70,6 +72,66 @@ class CliTest(unittest.TestCase):
         self.assertNotIn(invite["code"], str(self.run_cmd("devices")))
         self.assertTrue(self.run_cmd("revoke", invite["device"])["revoked"])
         self.assertEqual(self.run_cmd("devices")[0]["state"], "revoked")
+
+    @unittest.skipUnless(os.environ.get("CHIME_TEST_BIN"), "requires Chime")
+    def test_host_can_preview_and_try_a_hong_kong_level_in_an_isolated_folder(self):
+        draft = source()
+        draft.update(market="XHKG", code="00386", currency="HKD")
+        draft["levels"][0]["price"] = "4.645"
+        self.draft.write_text(json.dumps([draft]))
+        (self.root / "原件/对照.csv").write_text("代码,档位\n00386,4.645\n")
+        cmd = [
+            "publish",
+            "--input",
+            self.draft,
+            "--root",
+            self.root,
+            "--actor",
+            "tester",
+        ]
+        self.run_cmd(*cmd, "--confirm", self.run_cmd(*cmd)["plan"])
+        level = ["XHKG", "00386", "base"]
+        preview = self.run_cmd("preview", *level)
+        self.assertEqual(preview["params"]["market_symbol"], "hk00386")
+        self.assertEqual(preview["params"]["target_price"], 4.645)
+        trial = [
+            "simulate",
+            *level,
+            "--binary",
+            os.environ["CHIME_TEST_BIN"],
+            "--profile",
+            self.root / "trial",
+            "--revision",
+            preview["revision"],
+        ]
+        self.assertTrue(self.run_cmd(*trial)["changed"])
+        self.assertTrue(self.run_cmd(*trial)["replayed"])
+
+    def test_host_grants_one_active_device_additions_only_and_can_return_it_to_read_only(
+        self,
+    ):
+        mac = self.run_cmd("pair", "Mac")
+        phone = self.run_cmd("pair", "Phone")
+        self.run_cmd("watch-grant", mac["device"], status=1)
+        devices = Devices(self.store / "access.sqlite3")
+        paired = devices.pair(mac["code"])
+        devices.pair(phone["code"])
+        self.assertEqual(
+            [r["can_add"] for r in self.run_cmd("watch-devices")], [False, False]
+        )
+        self.run_cmd("watch-grant", mac["device"][:8], status=1)
+        self.assertTrue(self.run_cmd("watch-grant", mac["device"])["can_add"])
+        self.assertEqual(
+            [r["can_add"] for r in self.run_cmd("watch-devices")], [True, False]
+        )
+        self.assertFalse(self.run_cmd("watch-revoke", mac["device"])["can_add"])
+        self.assertIsNotNone(devices.authenticate(paired["token"]))
+        events = self.run_cmd("watch-audit")
+        self.assertEqual([r["event"] for r in events], ["grant", "revoke"])
+        self.assertNotIn(paired["token"], str(events))
+        self.run_cmd("revoke", mac["device"])
+        self.run_cmd("watch-grant", mac["device"], status=1)
+        self.assertEqual([r["label"] for r in self.run_cmd("watch-devices")], ["Phone"])
 
     def test_saving_a_draft_from_a_revision_can_be_reviewed_and_republished_without_losing_its_sources(
         self,
