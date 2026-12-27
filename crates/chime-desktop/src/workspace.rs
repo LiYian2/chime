@@ -25,6 +25,15 @@ pub fn home() -> Option<PathBuf> {
     env_path("HOME").or_else(|| env_path("USERPROFILE"))
 }
 
+/// Limit access at creation, even with a shared-group umask. Leave the
+/// permissions of existing, possibly user-managed directories untouched.
+pub(crate) fn create_profile_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)
+}
+
 fn data_home() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         home().map(|p| p.join("Library/Application Support"))
@@ -92,6 +101,7 @@ impl Profile {
     }
 
     pub fn open(&self, now: i64) -> Result<Desk, String> {
+        create_profile_dir(&self.dir).map_err(|e| format!("无法创建本机工作区。{e}"))?;
         let file = self.dir.join("workspace.json");
         let store = LocalStore::open(&file, self.initial_device.as_deref())
             .map_err(|e| format!("无法读取或创建本机记录。{}\n{e}", file.display()))?;
@@ -359,6 +369,21 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn new_profiles_are_private_even_when_the_default_umask_allows_group_writes() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let gui = tmp.path().join("gui");
+        let cli = tmp.path().join("cli");
+        let existing = tmp.path().metadata().unwrap().mode();
+        Profile::local(gui.clone()).open(0).unwrap();
+        let _lock = crate::agent::ipc::claim(&cli).unwrap().unwrap();
+        for dir in [gui, cli] {
+            assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        }
+        assert_eq!(tmp.path().metadata().unwrap().mode(), existing);
+    }
     #[test]
     fn a_failed_delivery_commit_is_retried_exactly_once_after_the_disk_recovers() {
         let tmp = tempfile::tempdir().unwrap();

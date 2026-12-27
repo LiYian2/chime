@@ -11,7 +11,7 @@ const APP_ID: &str = "io.github.liyian2.chime";
 /// Claim the data directory before loading records. A second launch opens the
 /// existing panel, but a separate CHIME_DATA_DIR still runs independently.
 pub fn acquire_instance(data_dir: &Path, quick: bool) -> Result<Option<SingleInstance>, String> {
-    let profile = std::fs::create_dir_all(data_dir)
+    let profile = crate::workspace::create_profile_dir(data_dir)
         .and_then(|()| data_dir.canonicalize())
         .map_err(|error| format!("无法访问 Chime 数据目录。{error}"))?;
     // CPUI hashes the name itself. Preserve non-UTF-8 paths as distinct names.

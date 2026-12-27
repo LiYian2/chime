@@ -11,7 +11,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{File, OpenOptions, TryLockError},
     io::{self, Read},
     path::Path,
     thread,
@@ -25,7 +25,7 @@ fn failed(e: io::Error) -> String {
     format!("无法访问工作区的写入锁。{e}")
 }
 pub fn claim(dir: &Path) -> Result<Option<File>, String> {
-    fs::create_dir_all(dir).map_err(failed)?;
+    crate::workspace::create_profile_dir(dir).map_err(failed)?;
     let path = dir.join(LOCK);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
@@ -150,6 +150,7 @@ pub use unix::Server;
 mod unix {
     use super::*;
     use std::{
+        fs,
         io::Write,
         net::Shutdown,
         os::unix::{
@@ -290,6 +291,7 @@ mod unix {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn aliases_to_another_file_cannot_be_truncated_as_a_lock() {
         for symlink in [false, true] {
