@@ -71,9 +71,10 @@ impl VerreThreadSnapshot {
         use VerreAgentPhase::*;
         match self.status {
             Status::Error if self.unseen_failure_id => Some(Failed),
+            // A nonblocking question survives the turn's transition to idle.
+            _ if self.open_question => Some(Question),
             // A request body would be required to safely call this an approval.
             Status::AwaitingInput => Some(NeedsAttention),
-            _ if self.open_question => Some(Question),
             Status::Running => Some(Running),
             Status::Idle | Status::Error => None,
         }
@@ -184,6 +185,32 @@ mod tests {
         assert_eq!(summary.question_count, 1);
         assert_eq!(summary.failed_count, 1);
         assert!(!format!("{summary:?}").contains("private-"));
+    }
+
+    #[test]
+    fn a_nonblocking_question_stays_actionable_when_its_turn_ends_without_a_second_notice() {
+        use VerreAgentPhase::{Failed, NeedsAttention, Question};
+        let snapshot = |status| {
+            VerreStatusSummary::active(vec![
+                thread("asked", status, json!({"openQuestion":true})),
+                thread("ambiguous", "awaiting_input", json!({})),
+                thread(
+                    "failed",
+                    "error",
+                    json!({"openQuestion":true,"unseenFailureId":"recent"}),
+                ),
+            ])
+        };
+        let waiting = snapshot("awaiting_input");
+        let idle = snapshot("idle");
+        let expected = vec![
+            (NeedsAttention, "Codex", 1),
+            (Question, "Codex", 1),
+            (Failed, "Codex", 1),
+        ];
+        assert_eq!(waiting.groups(), expected);
+        assert_eq!(idle.groups(), expected);
+        assert!(!idle.needs_notice_since(&waiting));
     }
 
     #[test]

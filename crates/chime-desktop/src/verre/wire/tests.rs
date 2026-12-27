@@ -391,3 +391,76 @@ fn read_only_protocol_counts_only_explicit_completed_root_turns_and_refreshes_af
         Event::State(first), Event::Completed, Event::Completed, Event::State(last)
     ] if first.running_count == 1 && last.pending_count == 1));
 }
+
+// Explicit opt-in only. Start a fresh adapter-free upstream binary in a private
+// home. Never inspect the running user's Verre or print the one-use launch URL.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Requires CHIME_VERRE_TEST_BIN pointing to a trusted adapter-free Verre CLI"]
+fn upstream_verre_empty_session_and_disconnect() {
+    use crate::verre::{auth, Monitor};
+    use std::{
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+    };
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let cli =
+        std::path::PathBuf::from(std::env::var_os("CHIME_VERRE_TEST_BIN").expect("test CLI path"));
+    assert!(cli.is_absolute() && cli.is_file());
+    let dir = auth::private_test_dir();
+    let chime = auth::private_test_dir();
+    let mut peer = Peer(
+        Command::new(cli)
+            .env_clear()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("VERRE_HOME", dir.path().join("sandbox"))
+            .args(["serve", "--port", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start private Verre peer"),
+    );
+    let output = peer.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let read = thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(output.take(1024)).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let url = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no local Verre URL");
+    read.join().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:") && url.contains("/#token="));
+    let mut client = Monitor::default();
+    let (tx, rx) = mpsc::channel();
+    client.connect(
+        url.trim(),
+        false,
+        cpui::Waker::new(move || {
+            let _ = tx.send(());
+        }),
+    );
+    drop(url);
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!client.poll(chime.path()));
+    assert!(client.summary().is_some(), "{}", client.status());
+    assert_eq!(client.status(), "运行 0 · 新完成 0");
+    assert!(auth::load(chime.path()).unwrap().is_none());
+    drop(peer);
+    rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    client.poll(chime.path());
+    assert!(client.summary().is_none());
+    assert_eq!(client.pet_label().as_deref(), Some("Verre 断连"));
+    assert_eq!(client.completed, 0);
+    client.disconnect(chime.path());
+}
