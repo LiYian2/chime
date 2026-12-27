@@ -17,6 +17,7 @@ mod ssh_link;
 mod timer;
 mod tools;
 mod ui;
+mod verre;
 mod workspace;
 
 use calendar::{now_ms, short};
@@ -88,6 +89,7 @@ struct Chime {
     retry_after: i64,
     background: background::Background,
     market: market::Market,
+    verre: verre::Monitor,
     #[cfg(unix)]
     phone: Option<phone::Phone>,
     #[cfg(unix)]
@@ -110,6 +112,7 @@ impl Chime {
             .collect();
         Self {
             market: market::Market::new(&profile.dir),
+            verre: verre::Monitor::default(),
             #[cfg(unix)]
             phone: None,
             desk,
@@ -186,6 +189,14 @@ impl Chime {
             _ if dx < -0.5 => PetAction::RunLeft,
             _ if due > 0 => PetAction::AlertTodo,
             _ if price > 0 => PetAction::AlertStock,
+            _ if self.verre.summary().is_some_and(|s| s.failed_count > 0) => PetAction::AlertTodo,
+            _ if self
+                .verre
+                .summary()
+                .is_some_and(|s| s.question_count + s.pending_count > 0) =>
+            {
+                PetAction::Waiting
+            }
             Some(Activity::TodoCompleted(true) | Activity::StepCompleted(true)) => PetAction::Happy,
             Some(Activity::Progress(p)) if !p.question.is_empty() => PetAction::Waiting,
             Some(_) => PetAction::Review,
@@ -197,6 +208,8 @@ impl Chime {
             format!("{due} 条提醒")
         } else if price > 0 {
             format!("{price} 条价位")
+        } else if let Some(label) = self.verre.pet_label() {
+            label
         } else if count > 0 {
             format!("待办 {count}")
         } else {
@@ -260,6 +273,8 @@ impl Chime {
                         } else {
                             if price > 0 {
                                 self.panel.show_market();
+                            } else if self.verre.pet_label().is_some() {
+                                self.panel.show_verre();
                             }
                             ui.open_window(Window::MAIN, panel_options())
                         }
@@ -394,6 +409,9 @@ impl App for Chime {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if self.platform.is_none() {
             self.platform = Some(Platform::new(app.waker(), self.instance.take()));
+            if !self.profile.is_demo() {
+                self.verre.restore(&self.profile.dir, app.waker());
+            }
             #[cfg(unix)]
             if let Some(owner) = self.owner.as_ref().filter(|_| !self.profile.is_demo()) {
                 match agent::ipc::Server::start(owner, app.waker()) {
@@ -440,6 +458,8 @@ impl App for Chime {
                 PlatformEvent::NotificationClicked(id) => {
                     if id == market::SYSTEM_ID {
                         self.panel.show_market();
+                    } else if id == verre::SYSTEM_ID {
+                        self.panel.show_verre();
                     } else {
                         self.panel.show_occurrence(id);
                     }
@@ -487,6 +507,7 @@ impl App for Chime {
             }
         }
         if !self.profile.is_demo() {
+            self.update_verre();
             self.background.update(&mut self.desk, app.waker(), now);
             #[cfg(unix)]
             if let Some(server) = &self.cli {

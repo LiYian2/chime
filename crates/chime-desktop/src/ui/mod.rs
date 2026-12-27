@@ -6,6 +6,7 @@ mod settings;
 mod sync;
 mod tasks;
 mod tools;
+mod verre;
 mod watch;
 
 use crate::{
@@ -107,6 +108,7 @@ pub(crate) struct Panel {
     audit: audit::History,
     alarms: alarms::AlarmView,
     watch: watch::View,
+    verre: verre::Form,
     error: Option<String>,
     saved: Option<(String, i64)>,
     packs: Option<Vec<chime_core::PetPack>>,
@@ -205,6 +207,9 @@ impl Chime {
                         });
                 });
             ui.separator();
+            if self.panel.page != Page::Settings {
+                self.panel.verre.cancel();
+            }
             if let Some(error) = &self.panel.error {
                 if ui.alert(error).danger().closable().closed() {
                     self.panel.error = None;
@@ -245,7 +250,10 @@ impl Chime {
                     .py(16)
                     .gap(14)
                     .children(|ui| match self.panel.page {
-                        Page::Tasks => self.tasks_ui(ui, now),
+                        Page::Tasks => {
+                            self.verre_strip(ui);
+                            self.tasks_ui(ui, now)
+                        }
                         Page::Journal => self.journal_ui(ui, now),
                         Page::Alarms => self.alarms_ui(ui, now),
                         Page::Market => self.market_ui(ui, now),

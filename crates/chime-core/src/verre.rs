@@ -1,28 +1,230 @@
-use serde::{Deserialize, Serialize};
+//! Volatile projection of Verre's ThreadSummary. Do not add title, preview,
+//! project paths or a Serialize implementation to the source snapshots.
+use serde::{de::IgnoredAny, Deserialize, Deserializer};
+use std::{collections::BTreeMap, fmt};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VerreAgentPhase {
     NeedsAttention,
+    Question,
     Failed,
     Running,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Running,
+    AwaitingInput,
+    Error,
     Idle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerreThreadSnapshot {
-    pub id: String,
-    pub agent_id: String,
-    pub title: String,
-    pub phase: VerreAgentPhase,
-    pub updated_at_ms: i64,
+fn non_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<IgnoredAny>::deserialize(d)?.is_some())
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Agent {
+    Codex,
+    Claude,
+    Gemini,
+    OpenCode,
+    #[serde(other)]
+    Other,
+}
+
+impl Agent {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::OpenCode => "OpenCode",
+            Self::Other => "Agent",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerreThreadSnapshot {
+    id: String,
+    agent_id: Agent,
+    status: Status,
+    #[serde(deserialize_with = "non_null")]
+    parent: bool,
+    archived: bool,
+    internal: bool,
+    #[serde(deserialize_with = "non_null")]
+    unseen_failure_id: bool,
+    open_question: bool,
+}
+
+impl VerreThreadSnapshot {
+    pub fn visible_root(&self) -> bool {
+        !self.id.is_empty() && !self.parent && !self.archived && !self.internal
+    }
+
+    fn phase(&self) -> Option<VerreAgentPhase> {
+        use VerreAgentPhase::*;
+        match self.status {
+            Status::Error if self.unseen_failure_id => Some(Failed),
+            // A request body would be required to safely call this an approval.
+            Status::AwaitingInput => Some(NeedsAttention),
+            _ if self.open_question => Some(Question),
+            Status::Running => Some(Running),
+            Status::Idle | Status::Error => None,
+        }
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct VerreStatusSummary {
-    pub installed: bool,
     pub running_count: usize,
-    pub needs_attention_count: usize,
+    pub pending_count: usize,
+    pub question_count: usize,
     pub failed_count: usize,
-    pub active_threads: Vec<VerreThreadSnapshot>,
+    threads: BTreeMap<String, (&'static str, VerreAgentPhase)>,
+}
+
+impl fmt::Debug for VerreStatusSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerreStatusSummary")
+            .field("running", &self.running_count)
+            .field("pending", &self.pending_count)
+            .field("questions", &self.question_count)
+            .field("failed", &self.failed_count)
+            .finish()
+    }
+}
+
+impl VerreStatusSummary {
+    pub fn active(threads: Vec<VerreThreadSnapshot>) -> Self {
+        let mut result = Self::default();
+        for thread in threads.into_iter().filter(|t| t.visible_root()) {
+            if let Some(phase) = thread.phase() {
+                result
+                    .threads
+                    .insert(thread.id, (thread.agent_id.label(), phase));
+            }
+        }
+        for (_, phase) in result.threads.values() {
+            match phase {
+                VerreAgentPhase::Running => result.running_count += 1,
+                VerreAgentPhase::NeedsAttention => result.pending_count += 1,
+                VerreAgentPhase::Question => result.question_count += 1,
+                VerreAgentPhase::Failed => result.failed_count += 1,
+            }
+        }
+        result
+    }
+
+    pub fn needs_notice_since(&self, previous: &Self) -> bool {
+        self.threads.iter().any(|(id, (_, phase))| {
+            *phase != VerreAgentPhase::Running
+                && previous.threads.get(id).map(|(_, old)| old) != Some(phase)
+        })
+    }
+
+    /// Actionable states first. Only the fixed agent labels leave this module.
+    pub fn groups(&self) -> Vec<(VerreAgentPhase, &'static str, usize)> {
+        let mut counts = BTreeMap::new();
+        for &(name, phase) in self.threads.values() {
+            *counts.entry((phase, name)).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|((phase, name), n)| (phase, name, n))
+            .collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn thread(id: &str, status: &str, flags: serde_json::Value) -> VerreThreadSnapshot {
+        let mut summary = json!({
+            "id": id, "agentId": "codex", "status": status, "live": true,
+            "title": "private-title", "preview": "private-text", "cwd": "private-dir",
+            "parent": null, "archived": false, "internal": false,
+            "unseenFailureId": null, "openQuestion": false
+        });
+        for (key, value) in flags.as_object().unwrap() {
+            summary[key] = value.clone();
+        }
+        serde_json::from_value(summary).unwrap()
+    }
+
+    #[test]
+    fn active_counts_root_threads_without_guessing_approval_or_collecting_previews() {
+        let summary = VerreStatusSummary::active(vec![
+            thread("private-running", "running", json!({})),
+            thread("private-running", "running", json!({})),
+            thread("private-blocked", "awaiting_input", json!({})),
+            thread("private-question", "idle", json!({"openQuestion":true})),
+            thread(
+                "private-error",
+                "error",
+                json!({"unseenFailureId":"private-failure"}),
+            ),
+            thread("private-idle", "idle", json!({})),
+            thread("private-archived", "running", json!({"archived":true})),
+            thread("private-internal", "running", json!({"internal":true})),
+            thread(
+                "private-child",
+                "running",
+                json!({"parent":{"id":"private-running"}}),
+            ),
+        ]);
+        assert_eq!(summary.running_count, 1);
+        assert_eq!(summary.pending_count, 1);
+        assert_eq!(summary.question_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert!(!format!("{summary:?}").contains("private-"));
+    }
+
+    #[test]
+    fn a_stale_failure_marker_or_an_already_reviewed_error_is_not_an_actionable_failure() {
+        let summary = VerreStatusSummary::active(vec![
+            thread("running", "running", json!({"unseenFailureId":"old"})),
+            thread("seen", "error", json!({})),
+            thread("reviewed", "error", json!({"openQuestion":true})),
+        ]);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.question_count, 1);
+        assert_eq!(summary.running_count, 1);
+    }
+
+    #[test]
+    fn alert_only_on_a_new_actionable_phase_even_if_totals_stay_constant() {
+        let snapshot = |id, status| VerreStatusSummary::active(vec![thread(id, status, json!({}))]);
+        let initial = VerreStatusSummary::default();
+        let running = snapshot("a", "running");
+        let waiting = snapshot("a", "awaiting_input");
+        let other = snapshot("b", "awaiting_input");
+        let failed = VerreStatusSummary::active(vec![thread(
+            "b",
+            "error",
+            json!({"unseenFailureId":"new"}),
+        )]);
+        let question = VerreStatusSummary::active(vec![thread(
+            "b",
+            "idle",
+            json!({"openQuestion":true,"agentId":"unknown-private-agent"}),
+        )]);
+        assert!(!running.needs_notice_since(&initial));
+        assert!(waiting.needs_notice_since(&running));
+        assert!(!waiting.needs_notice_since(&waiting));
+        assert!(other.needs_notice_since(&waiting));
+        assert!(failed.needs_notice_since(&other));
+        assert!(question.needs_notice_since(&failed));
+        assert!(!initial.needs_notice_since(&failed));
+        assert_eq!(
+            question.groups(),
+            vec![(VerreAgentPhase::Question, "Agent", 1)]
+        );
+    }
 }

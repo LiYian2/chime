@@ -11,6 +11,9 @@ impl Chime {
         }
         self.quick_settings(ui, now);
         self.clipboard_settings(ui);
+        if !demo {
+            self.verre_card(ui);
+        }
         ui.card().w_fill().gap(12).p(15).children(|ui| {
             section(ui, "桌宠与入口");
             let mut visible = self.desk.data().preferences.show_pet;
