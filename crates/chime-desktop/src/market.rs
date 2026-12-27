@@ -536,7 +536,11 @@ impl Market {
                     self.worker = None;
                     if self.missing.len() >= self.watch.len() {
                         self.failures = (self.failures + 1).min(3);
-                        self.next = now + (PERIOD << self.failures).min(MINUTE);
+                        self.next = session.retry_deadline(
+                            now,
+                            (PERIOD << self.failures).min(MINUTE),
+                            PERIOD,
+                        );
                     } else {
                         self.failures = 0;
                     }
@@ -552,7 +556,7 @@ impl Market {
                 Ok(rx) => self.worker = Some(rx),
                 Err(e) => {
                     self.error = Some(e);
-                    self.next = now + MINUTE;
+                    self.next = session.retry_deadline(now, MINUTE, PERIOD);
                 }
             }
         }

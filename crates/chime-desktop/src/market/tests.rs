@@ -1147,3 +1147,25 @@ fn real_market_pair() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn failed_batches_still_retry_within_the_final_print_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Profile::local(dir.path().to_owned()).open(at()).unwrap();
+    seed(&mut d).unwrap();
+    let mut m = Market::new(dir.path());
+    let mut bg = Background::default();
+    let close = at() + 5 * HOUR;
+    m.tick(&mut d, &mut bg, Waker::new(|| {}), at() - HOUR);
+    for t in [close - 10_000, close + 1000] {
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        m.worker = Some(rx);
+        m.failures = 2;
+        m.missing.insert("sh510300".to_owned());
+        let (notice, next) = m.tick(&mut d, &mut bg, Waker::new(|| {}), t);
+        assert!(notice.is_none() && !m.loading());
+        assert_eq!(next, Some(if t < close { close } else { t + PERIOD }));
+        assert_eq!(next, Some(m.next));
+    }
+}

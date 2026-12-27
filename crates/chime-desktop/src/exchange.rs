@@ -145,6 +145,20 @@ impl Calendar {
         }
     }
 
+    // A minute of exponential backoff during the closing auction could
+    // otherwise skip all 45 seconds for which a final print is accepted.
+    pub(crate) fn retry_deadline(&self, now: i64, delay: i64, period: i64) -> i64 {
+        use crate::calendar::{DAY, HOUR};
+        match self.phase(now) {
+            Phase::ClosingAuction => {
+                let midnight = now - (now + 8 * HOUR).rem_euclid(DAY);
+                (now + delay).min(midnight + 15 * HOUR)
+            }
+            Phase::Final => now + period,
+            _ => now.saturating_add(delay),
+        }
+    }
+
     pub fn open(&self, now_ms: i64) -> bool {
         matches!(
             self.phase(now_ms),
