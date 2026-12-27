@@ -44,6 +44,23 @@ fn validate<'a>(rules: impl Iterator<Item = &'a Rule>) -> Result<(), String> {
         if rule.acknowledged_at_ms.is_some() && rule.triggered_at_ms.is_none() {
             return Err("确认价位提醒时缺少原始触发时间".into());
         }
+        if rule
+            .target_version
+            .as_ref()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return Err("目标价版本格式无效".into());
+        }
+        if rule.signal.as_ref().is_some_and(|s| {
+            rule.triggered_at_ms.is_none()
+                || !s.price.is_finite()
+                || s.price <= 0.0
+                || s.source.trim().is_empty()
+                || s.source.len() > 64
+                || s.source.chars().any(char::is_control)
+        }) {
+            return Err("行情事件缺少有效的触发记录、价格或来源".into());
+        }
     }
     Ok(())
 }
@@ -57,7 +74,7 @@ enum Kind {
     Observation,
 }
 
-fn same_target(left: &Rule, right: &Rule) -> bool {
+pub fn same_target(left: &Rule, right: &Rule) -> bool {
     left.code == right.code
         && left.market_symbol == right.market_symbol
         && left.direction == right.direction
@@ -72,6 +89,7 @@ fn same_details(left: &Rule, right: &Rule) -> bool {
         && left.buffer_percent == right.buffer_percent
         && left.expires_at_ms == right.expires_at_ms
         && left.repeat_policy == right.repeat_policy
+        && left.notify_on_target == right.notify_on_target
         && left.is_enabled == right.is_enabled
         && left.tags == right.tags
         && left.deleted == right.deleted
@@ -81,6 +99,7 @@ fn discard_copied_event(previous: &Rule, next: &mut Rule) {
     if !same_target(previous, next) && previous.triggered_at_ms == next.triggered_at_ms {
         next.triggered_at_ms = None;
         next.acknowledged_at_ms = None;
+        next.signal = None;
     } else if previous.triggered_at_ms != next.triggered_at_ms
         && previous.acknowledged_at_ms == next.acknowledged_at_ms
     {
@@ -107,6 +126,12 @@ impl Change {
         // its return. An observation made against that exact revision still
         // qualifies even when the observing machine runs a slow clock.
         let next = &self.rule;
+        if self.kind != Kind::Snapshot
+            && current.target_version == next.target_version
+            && (current.target_version.is_some() || next.signal.is_some())
+        {
+            return false;
+        }
         let observes_current = self.kind == Kind::Observation
             && current.updated_at_ms == next.updated_at_ms
             && current.updated_by == next.updated_by;
@@ -127,6 +152,11 @@ fn merge(current: &mut Rule, change: &Change) {
     }
     if next.deleted {
         *current = next.clone();
+        return;
+    }
+    if matches!(change.kind, Kind::Observation | Kind::Edit)
+        && current.target_version != next.target_version
+    {
         return;
     }
     // An acknowledgment is not an edit to the rule definition, even if an
@@ -153,17 +183,46 @@ fn merge(current: &mut Rule, change: &Change) {
         merged.last_quote_at_ms = other.last_quote_at_ms;
         merged.last_price = other.last_price;
     }
-    // Trigger time identifies the event within one target. Compare triggers
-    // before looking at acknowledgment times, which may come from a slow clock.
+    // Two sources may sample a crossing at different instants. Match native
+    // events by trading day, stage and repeat number before comparing stamps.
+    // A v1 producer with no signal still uses the trigger time as identity.
     if obsolete_event {
         merged.triggered_at_ms = None;
         merged.acknowledged_at_ms = None;
-    } else if same_target(other, &merged) {
-        if other.triggered_at_ms > merged.triggered_at_ms {
+        merged.signal = None;
+    } else if same_target(other, &merged) && other.target_version == merged.target_version {
+        let (newer, same) = match (&merged.signal, &other.signal) {
+            (Some(a), Some(b)) => {
+                let x = merged.signal_key(a);
+                let y = merged.signal_key(b);
+                // On concurrent, equivalent alerts retain the first delivery.
+                // An acknowledgment of either copy silences the other.
+                (
+                    y > x
+                        || (x == y
+                            && (other.triggered_at_ms, b.quote_at_ms, &b.source)
+                                < (merged.triggered_at_ms, a.quote_at_ms, &a.source)),
+                    // A half-hour repeat is still the same alert. Acknowledging
+                    // any reminder in that series silences the whole series.
+                    (x.0, x.1) == (y.0, y.1),
+                )
+            }
+            _ => (
+                other.triggered_at_ms > merged.triggered_at_ms
+                    || (other.triggered_at_ms == merged.triggered_at_ms
+                        && merged.signal.is_none()
+                        && other.signal.is_some()),
+                other.triggered_at_ms == merged.triggered_at_ms,
+            ),
+        };
+        let ack = merged.acknowledged_at_ms.max(other.acknowledged_at_ms);
+        if newer {
             merged.triggered_at_ms = other.triggered_at_ms;
             merged.acknowledged_at_ms = other.acknowledged_at_ms;
-        } else if other.triggered_at_ms == merged.triggered_at_ms {
-            merged.acknowledged_at_ms = merged.acknowledged_at_ms.max(other.acknowledged_at_ms);
+            merged.signal.clone_from(&other.signal);
+        }
+        if same {
+            merged.acknowledged_at_ms = ack;
         }
     }
     if change.kind == Kind::Snapshot {
@@ -177,10 +236,16 @@ fn merge(current: &mut Rule, change: &Change) {
 /// observations have their own timestamps.
 pub fn merge_import(local: &[Rule], incoming: &[Rule]) -> Result<Vec<Rule>, String> {
     let mut book = local.to_vec();
+    let existing: HashMap<_, _> = local.iter().map(|r| (&r.id, r)).collect();
     let changes = incoming
         .iter()
         .cloned()
         .map(|mut r| {
+            if let Some(prev) = existing.get(&r.id) {
+                if r.target_version.is_none() && same_target(prev, &r) {
+                    r.target_version.clone_from(&prev.target_version);
+                }
+            }
             // Legacy producers can accidentally copy a previous receipt. A
             // v1 import must date its acknowledgment at or after its trigger.
             // The native journal carries the acknowledgment on a causal edit.

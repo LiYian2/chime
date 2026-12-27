@@ -511,6 +511,7 @@ dependencies = [
  "cpui",
  "cpui-desktop",
  "cpui-notify",
+ "encoding_rs",
  "rustix 1.1.7",
  "serde",
  "serde_json",

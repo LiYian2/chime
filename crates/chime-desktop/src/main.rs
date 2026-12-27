@@ -3,9 +3,14 @@ mod background;
 mod bridge;
 mod calendar;
 mod commands;
+mod exchange;
 #[cfg(test)]
 mod interaction;
+mod market;
+#[cfg(unix)]
+mod phone;
 mod platform;
+mod quotes;
 mod replica;
 mod ssh_link;
 mod timer;
@@ -29,6 +34,9 @@ fn pet() -> Window {
 }
 fn notice() -> Window {
     Window::named("alarm")
+}
+fn price_notice() -> Window {
+    Window::named("price")
 }
 
 fn default_pet() -> Bitmap {
@@ -70,8 +78,12 @@ struct Chime {
     timer: Option<Timer>,
     pending: HashSet<String>,
     notice_until: Option<i64>,
+    price_until: Option<i64>,
     retry_after: i64,
     background: background::Background,
+    market: market::Market,
+    #[cfg(unix)]
+    phone: Option<phone::Phone>,
     #[cfg(unix)]
     cli: Option<agent::ipc::Server>,
     owner: Option<std::fs::File>,
@@ -91,6 +103,9 @@ impl Chime {
             .map(|o| o.id.clone())
             .collect();
         Self {
+            market: market::Market::new(&profile.dir),
+            #[cfg(unix)]
+            phone: None,
             desk,
             profile,
             instance,
@@ -101,6 +116,7 @@ impl Chime {
             platform: None,
             timer: None,
             notice_until: None,
+            price_until: None,
             retry_after: 0,
             background: background::Background::default(),
             #[cfg(unix)]
@@ -144,16 +160,8 @@ impl Chime {
             .filter(|t| !t.deleted && !t.is_completed)
             .count();
         let due = w.reminders.unacknowledged().len();
-        let price = w
-            .alerts
-            .iter()
-            .filter(|a| {
-                !a.deleted
-                    && a.is_enabled
-                    && a.triggered_at_ms.is_some()
-                    && a.acknowledged_at_ms.is_none()
-            })
-            .count();
+        let now = now_ms();
+        let price = w.alerts.iter().filter(|a| a.outstanding(now)).count();
         let title = if due > 0 {
             format!("{due} 条提醒")
         } else if price > 0 {
@@ -205,6 +213,9 @@ impl Chime {
                         if due > 0 {
                             self.open_alerts(ui)
                         } else {
+                            if price > 0 {
+                                self.panel.show_market();
+                            }
                             ui.open_window(Window::MAIN, panel_options())
                         }
                     }
@@ -260,8 +271,14 @@ impl Chime {
         }
     }
 
-    fn check_alarms(&mut self, app: &mut AppControl<'_>, now: i64) {
+    fn check_alarms(&mut self, app: &mut AppControl<'_>, now: i64, price_wake: Option<i64>) {
+        let arm = |due: Option<i64>| {
+            if let Some(timer) = &self.timer {
+                timer.arm(due.into_iter().chain(price_wake).min());
+            }
+        };
         if self.retry_after > now {
+            arm(Some(self.retry_after));
             return;
         }
         let Some(platform) = &self.platform else {
@@ -280,17 +297,13 @@ impl Chime {
             Err(e) => {
                 self.panel.error(e);
                 self.retry_after = now + 15_000;
-                if let Some(timer) = &self.timer {
-                    timer.arm(Some(self.retry_after));
-                }
+                arm(Some(self.retry_after));
                 return;
             }
         };
         self.retry_after = 0;
         let w = self.desk.data();
-        if let Some(timer) = &self.timer {
-            timer.arm(self.background.deadline(&self.desk, now));
-        }
+        arm(self.background.deadline(&self.desk, now));
         let outstanding: HashSet<_> = w
             .reminders
             .unacknowledged()
@@ -372,7 +385,11 @@ impl App for Chime {
                     activation = token
                 }
                 PlatformEvent::NotificationClicked(id) => {
-                    self.panel.show_occurrence(id);
+                    if id == market::SYSTEM_ID {
+                        self.panel.show_market();
+                    } else {
+                        self.panel.show_occurrence(id);
+                    }
                     show = true
                 }
             }
@@ -398,14 +415,22 @@ impl App for Chime {
             _ => {}
         }
         let now = now_ms();
+        #[cfg(unix)]
+        if let Some(service) = &mut self.phone {
+            if let Err(e) = service.poll() {
+                self.phone = None;
+                self.panel.error(e);
+            }
+        }
         if !self.profile.is_demo() {
             self.background.update(&mut self.desk, app.waker(), now);
             #[cfg(unix)]
             if let Some(server) = &self.cli {
-                server.drain(&mut self.desk);
+                server.drain(&mut self.desk, &self.market);
             }
         }
-        self.check_alarms(app, now);
+        let price_wake = self.check_market(app, now);
+        self.check_alarms(app, now, price_wake);
         self.background.publish(&self.desk);
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -413,6 +438,8 @@ impl App for Chime {
             self.pet_ui(ui);
         } else if ui.window() == notice() {
             self.notice_ui(ui);
+        } else if ui.window() == price_notice() {
+            self.price_notice_ui(ui);
         } else {
             self.panel_ui(ui);
         }

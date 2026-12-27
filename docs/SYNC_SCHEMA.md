@@ -29,6 +29,14 @@
 - [价位](../crates/chime-core/src/price_delta.rs)按每档的稳定 ID 合并。编辑说明与调整目标分别处理。目标变化清除沿用的旧触发和确认，过时确认不能消费新事件。HPC 默认模板作为整体同步。
 - 原始历史保留操作者当时看到的状态。断联后两端同时修改同一字段时，最后生效值按逻辑顺序确定。`prev` 仅用于识别历史分叉。拥有文件写权限的账户可以改动本机历史，不能把它当作不可篡改的审计凭证。
 
+### 价位事件
+
+每个价位记录的 `target_version` 是创建或变更证券、市场、方向、目标价时由写入端分配的 UUID。即使一个目标从 A 改到 B 又改回 A，旧 A 的确认也不能作用于新 A。未携带版本的同目标旧文件导入时沿用本机已知的版本。
+
+`signal` 保存实际触发时的 `stage`（`near` 或 `reached`）、`price`、`source`、`quote_at_ms` 和从零起算的 `round`。`triggered_at_ms` 是提交提醒的时间，`acknowledged_at_ms` 是用户确认时间。桌面内存里的普通报价可以比触发价新，不生成修改。手机及 CLI 确认时必须带回所见的 `expected_triggered_at_ms`。
+
+双端独立采样的时间可能不同。同一规则版本内，按北京时间交易日、是否启用了单独的到价阶段和轮次识别同一提醒。`once` 不区分日期，`every30_min` 的同日同阶段各轮共用确认。重连时合并重复触发，保留双方原始修改历史。旧文件没有 `signal` 时按触发时间匹配。详见[价位判断](../crates/chime-core/src/price_watch.rs)与[跨机回放](../crates/chime-desktop/src/market/tests.rs)。
+
 ### 验证入口
 
 默认测试包含[两端离线重连](../crates/chime-desktop/src/bridge/journey.rs)、[桌面交互](../crates/chime-desktop/src/interaction.rs)和[多进程 CLI](../crates/chime-desktop/tests/cli.rs)。`real_desktop_step` 单独在真实设备或独立中转上执行，需要显式指定隔离目录和测试组。运行前请阅读该测试源码，避免把测试数据写入实际工作区。
@@ -95,7 +103,8 @@
       "tags": ["ETF", "buy"],
       "analysis_source": "analysis-node",
       "expires_at_ms": null,
-      "repeat_policy": "every30_min",
+      "repeat_policy": "daily_once",
+      "notify_on_target": false,
       "is_enabled": true,
       "triggered_at_ms": null,
       "acknowledged_at_ms": null,

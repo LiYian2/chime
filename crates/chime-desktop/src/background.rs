@@ -122,6 +122,29 @@ pub struct Background {
 }
 
 impl Background {
+    pub fn market_role(&self, desk: &Desk, now: i64) -> crate::market::Role {
+        use crate::market::Role;
+        if desk.data().sync == SyncConfig::Off || self.error.is_some() {
+            return Role::Local;
+        }
+        if now < self.first_check_until || self.report.is_none() {
+            return Role::Connecting;
+        }
+        if (desk.data().sync.is_backup() && !self.report.as_ref().is_some_and(|r| r.online))
+            || self
+                .checked_at()
+                .is_some_and(|t| now.saturating_sub(t) > 15_000)
+        {
+            // An offline report may predate the other desktop waking. Request
+            // a fresh exchange and allow a short grace before acting alone.
+            return Role::Connecting;
+        }
+        if desk.data().sync.is_backup() {
+            Role::Backup
+        } else {
+            Role::Primary
+        }
+    }
     pub fn checked_at(&self) -> Option<i64> {
         self.worker
             .as_ref()

@@ -1,6 +1,6 @@
 # Chime · 桌宠、进度记录与轻提醒
 
-产品方向与阶段记录。第一阶段从独立本机工作区开始，第二阶段已支持 macOS 与 Ubuntu 双向同步和有修改记录的 Agent CLI。下文的一天使用场景包含后续规划。
+产品方向与阶段记录。第一阶段完成本机工作区，第二阶段加入 macOS 与 Ubuntu 双向同步和有修改记录的 Agent CLI。第三阶段已接入独立盯盘和手机网页。下文的一天使用场景包含后续规划。
 
 **忙的时候，只告诉我什么事在等我。停下来的时候，帮我记住下次从哪里开始。** 平时只露出桌宠和待处理数量。点一下看需要回应的事、上次停下的位置和下一次提醒。拖入文件时直接展开暂存架。历史、统计和规则编辑放在完整面板里。
 
@@ -13,18 +13,19 @@
 
 ## 当前进度
 
-Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一阶段已完成本机待办、进度记录、提醒、桌宠和托盘入口。第二阶段增加[双机同步](SYNC.md)、HPC 默认模板和 [Agent 接口](CLI.md)。实际交互和本机文件位置见[使用指南](USAGE.md)。
+Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一阶段已完成本机待办、进度记录、提醒、桌宠和托盘入口。第二阶段增加[双机同步](SYNC.md)、HPC 默认模板和 [Agent 接口](CLI.md)。第三阶段增加[行情与价位提醒](MARKET.md)和[手机访问](MOBILE.md)。实际交互和本机文件位置见[使用指南](USAGE.md)。
 
 | 场景 | Swift 版 Marionette 参考 | 当前 Chime |
 | --- | --- | --- |
 | 桌宠、主面板 | 单击开关面板、菜单栏入口、动画、拖放 | [点桌宠打开面板](../crates/chime-desktop/src/main.rs)，支持拖动、穿透和[菜单栏或托盘](../crates/chime-desktop/src/platform.rs)。使用静态图，支持发现角色包 |
 | 待办、提醒 | 步骤备注、模板、提醒时间、截止时间、延后 | [任务与逐日历史](../crates/chime-core/src/tasks.rs)、[单次提醒与 HPC](../crates/chime-core/src/reminders.rs)、[本机自动保存](../crates/chime-core/src/local.rs) |
 | Verre | 只读查询最近 50 条非归档、非内部线程，按状态变化提示 | 已有[摘要类型](../crates/chime-core/src/verre.rs)，采集和状态展示待接入 |
-| 盯盘 | 有行情主备源、交易时段、接近与到价判断、通知、可选待办 | [代码规范化和显示精度](../crates/chime-core/src/stock.rs)、[多档规则与独立确认](../crates/chime-core/src/price_delta.rs)。实时源与到价判断待接入 |
+| 盯盘 | 有行情主备源、交易时段、接近与到价判断、通知、可选待办 | [双源行情](../crates/chime-desktop/src/quotes.rs)、[交易日历](CALENDAR.md)、[多档判断](../crates/chime-core/src/price_watch.rs)、[双机提醒与接手](MARKET.md) |
+| 手机 | 桌面应用 | [浏览器端](MOBILE.md)可看今日、加待办、补进度、改提醒、看价位和确认 |
 | 暂存、剪贴板 | 多次收集、逐项拖出、文本历史、打码预览与复制原文 | 待接入 |
 | 跨设备 | 本机文件 | [通过 SSH 直连或独立中转](SYNC.md)交换待办、步骤、问答、提醒、模板和价位规则。支持离线合并和[修改历史](CLI.md) |
 
-旧版关键代码在同级项目 `MarionetteDeskPet/Sources/Marionette/` 下的 `AppState.swift`、`Pet/PetWindowController.swift`、`Services/VerreMonitorService.swift`、`Services/StockQuoteService.swift` 和 `Views/ShelfPanelView.swift`。Swift 版对照来自源码核查。Chime 的 macOS 和 Ubuntu 已做跨机离线重连、提醒接手及桌面与 CLI 同时读写验证。尚未验证实盘。
+旧版关键代码在同级项目 `MarionetteDeskPet/Sources/Marionette/` 下的 `AppState.swift`、`Pet/PetWindowController.swift`、`Services/VerreMonitorService.swift`、`Services/StockQuoteService.swift` 和 `Views/ShelfPanelView.swift`。Swift 版对照来自源码核查。Chime 已在 macOS 和 Ubuntu 上验证跨机离线重连、提醒接手、公开行情查询及桌面与 CLI 同时读写。手机交互已用浏览器的移动视口测试，仍需真机验证。
 
 ## 建议先做好的四件事
 
@@ -67,11 +68,11 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 | 在手机点「知道了」 | 同步本次确认，其他端停止催促，第二档继续有效 |
 | 行情过期、休市或现价缺失 | 显示最后有效时间和暂停原因，不用昨收触发 |
 
-建议默认在首次进入或越过关注区间时轻提示一次。到价后再提醒、定时复提、自动生成待办和离屏推送分别可选。确认按钮用「知道了」，无需表明是否挂单。同一交易日、同一规则版本的同一级别默认只提醒一次。多档同时触发时合并成一条，并列明涉及的档位。向上关注的规则按相反方向判断。
+默认在首次进入或越过关注区间时轻提示一次。到价后再提醒和定时复提分别可选。确认按钮用「知道了」，无需表明是否挂单。同一交易日、同一规则版本的同一级别默认只提醒一次。多档同批触发时合并成一条。向上关注的规则按相反方向判断。自动生成待办和手机离屏推送留待后续。
 
 旧版复用前要检查三处。`StockQuoteService.swift` 会用昨收补缺失现价，`AppState.swift` 的半小时复提没有重新核实当前报价和时段，`AShareMarketClock.swift` 只内置 2026 年休市表。交易日要按市场时区划分，并有更新日历的途径。
 
-**后续盯盘设计**　只由分析机拉行情可以减少数据源请求，但分析机断电后所有设备都将失去新信号。分析机负责维护和发布价位规则。每个运行中的桌面端保存规则，接入行情后各自检查新鲜报价。两端联机时优先在一端提醒，另一端等待触发回执并在超时后接手。断联时优先避免漏报，可能重复提示。两端都退出时无法监测。第二阶段只实现规则、外部事件和确认同步，实时行情与交易时段校验留到第三阶段。
+**双机盯盘**　分析机负责维护和发布价位规则。每个运行中的桌面端保存规则，各自检查新鲜报价。两端联机时 Mac 优先提醒，Ubuntu 等待触发回执并在超时后接手。断联时优先避免漏报，可能重复提示。两端都退出时无法监测。交易日历、报价时间校验和普通报价缓存均在本机处理。
 
 ### 4. 桌宠负责提示和召回，详细处理留在原工具
 
@@ -86,8 +87,8 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 
 1. **第一阶段已实现，记录可靠，入口随时可用。** 本机自动保存、唯一设备 ID、示例与真实数据隔离。关闭面板后仍能从桌宠或菜单重新打开。完成读论文的两天流程和一个 HPC 模板。
 2. **第二阶段已实现，两台电脑接力。** macOS 和 Ubuntu 通过每台设备独立的变更记录同步待办、步骤、进度、模板、提醒、价位规则和确认。各端保留自己的桌宠和通知偏好。CLI 读写共用桌面逻辑，新增、修改和删除可追溯。剪贴板原文、文件路径、Verre 会话、本机使用明细和凭据不在同步范围。
-3. **接入真实事件。** 用固定行情序列测完多档、静默、过期与确认，再接实时源。用 Verre 真实会话验证计数。接入暂存架、剪贴板时分别验证跨应用拖放和隐私边界。
-4. **按实际需要扩展。** 手机先支持看今日、补进度、改提醒、确认通知。PWA 是可试方案，原生客户端留待真机验证。使用统计、音乐和刘海样式可独立开启。角色动作不同步单独跟进。
+3. **第三阶段，独立盯盘和手机访问。** 两台电脑各自拉取报价，协调接近与到价提醒。手机 PWA 通过一台电脑查看今日、补进度、修改提醒和确认通知。桌面之外的系统推送和原生移动应用仍需评估。
+4. **后续规划。** 用 Verre 真实会话验证计数。接入暂存架、剪贴板时分别验证跨应用拖放和隐私边界。使用统计、音乐和刘海样式可独立开启。角色动作不同步单独跟进。
 
 ### 平台与开销
 
@@ -110,3 +111,5 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 | 同一标的同方向两档与重复推送 | 每档 ID 独立，改备注保留确认，换目标清除旧事件 | [规则测试](../crates/chime-core/tests/price_delta.rs)、[分析脚本测试](../examples/test_push_analysis_alert.py) |
 | 两端离线编辑后重连 | 保留双方步骤与进度，已删除任务不复活 | [双机七步测试](../crates/chime-desktop/src/bridge/journey.rs) |
 | 同一命令并发重试 | 同一工作区复用已保存回执，删除后仍能查修改历史 | [可执行程序测试](../crates/chime-desktop/tests/cli.rs) |
+| 收盘、午休、过期或对端已触发 | 只用有效报价，备机接手前复核触发与确认 | [交易时段](../crates/chime-desktop/src/exchange.rs)、[双机行情验证](../crates/chime-desktop/src/market/tests.rs) |
+| 手机与桌面同时改提醒 | 保留草稿并展示最新计划，写入有回执 | [本机 HTTP 测试](../scripts/test_chime_phone.py)、[手机网页交互](../scripts/check_phone_browser.py) |

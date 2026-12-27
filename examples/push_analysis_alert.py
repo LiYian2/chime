@@ -121,7 +121,7 @@ def _validate(env):
             or not re.fullmatch("[0-9]{6}", code)
             or row.get("market_symbol") not in ("sh" + code, "sz" + code, "bj" + code)
             or row.get("direction") not in ("buy_below", "sell_above")
-            or row.get("repeat_policy", "every30_min") not in ("once", "daily_once", "every30_min")
+            or row.get("repeat_policy", "daily_once") not in ("once", "daily_once", "every30_min")
             or any(not isinstance(row.get(k, ""), str) for k in labels)
             or not isinstance(tags, list)
             or not all(isinstance(tag, str) for tag in tags)
@@ -130,6 +130,7 @@ def _validate(env):
             or not 0 <= buffer < float("inf")
             or (row.get("last_price") is not None and not _price(row["last_price"]))
             or type(row.get("is_enabled", True)) is not bool
+            or type(row.get("notify_on_target", False)) is not bool
             or any(row.get(k) is not None and not _stamp(row[k]) for k in timestamps)
             or (row.get("acknowledged_at_ms") is not None and row.get("triggered_at_ms") is None)
         ):
@@ -198,7 +199,7 @@ def upsert_alert(
         "buffer_percent": 1.5,
         "tags": ["analysis"],
         "expires_at_ms": None,
-        "repeat_policy": "every30_min",
+        "repeat_policy": "daily_once",
         "is_enabled": True,
         "deleted": False,
         **(previous or {}),
@@ -213,6 +214,7 @@ def upsert_alert(
         target_price,
     ):
         record.update(triggered_at_ms=None, acknowledged_at_ms=None)
+        record.pop("signal", None)
     record.update(
         code=digits,
         market_symbol=symbol,

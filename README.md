@@ -4,7 +4,9 @@
 [![Release](https://github.com/LiYian2/chime/actions/workflows/release.yml/badge.svg)](https://github.com/LiYian2/chime/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com/DEEIX-AI/cpui). It keeps track of where you stopped, what you finished, and when to check back. The current interface is in Simplified Chinese. [中文使用指南](docs/USAGE.md) · [双机同步](docs/SYNC.md) · [Agent CLI](docs/CLI.md) · [产品规划](docs/PRODUCT.md)
+Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com/DEEIX-AI/cpui). It keeps track of where you stopped, what you finished, and when to check back. The current interface is in Simplified Chinese.
+
+[中文使用指南](docs/USAGE.md) · [盯盘与去重](docs/MARKET.md) · [手机访问](docs/MOBILE.md) · [双机同步](docs/SYNC.md) · [Agent CLI](docs/CLI.md) · [产品规划](docs/PRODUCT.md)
 
 ## Using Chime
 
@@ -13,6 +15,8 @@ Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com
 - **Set a reminder.** Schedule one independently or link it to a task. The HPC template separates a queue check from an allocation. Start with the actual grant time, preview warnings, renew or release early.
 - **Close the panel and keep working.** Click the pet, the tray menu or launch Chime again to reopen it. Drag the label above the pet to move it. Closing a window leaves the reminder service running. Quit through Settings or the tray to stop it.
 - **Work on two computers.** [Pair macOS and Ubuntu](docs/SYNC.md) over an existing SSH connection or an optional private relay. Each computer stores a full local copy. Pending changes merge when they reconnect.
+- **Watch a price.** Add multiple levels for a mainland Chinese stock or ETF under 盯盘. Each running desktop [checks timestamped quotes independently](docs/MARKET.md). Online peers coordinate alerts and acknowledgments. If both lose contact, both may notify.
+- **Continue on a phone.** Enable 手机访问 in Settings and [forward the loopback port](docs/MOBILE.md). The browser companion can add tasks, log progress, reschedule reminders and acknowledge price alerts.
 - **Let a script help.** The [JSON CLI](docs/CLI.md) reads and edits tasks, steps, progress, reminders, HPC plans and price rules. Review changes, including deletions, under 记录 → 修改记录.
 
 Submitted changes are saved automatically to a private local workspace. System notifications are optional and off by default. With them off, Chime shows a small local notification and keeps the item in the panel. If Chime is not running, it checks overdue items at the next launch.
@@ -73,7 +77,9 @@ The workspace contains plain JSON. Each new workspace gets a stable UUID. Keep t
 
 Device sync is opt-in. The shared history includes original edits, deleted content, request IDs and labels. SSH aliases, keys and notification settings remain on each computer. The optional Linux relay stores plaintext data in the chosen account. [Setup, troubleshooting and limitations](docs/SYNC.md).
 
-The [analysis example](examples/push_analysis_alert.py) writes a separate file for `--import-rules`. Each price level has its own ID and receipt. Live market quotes are still pending. Animated sprite packs, Verre, clipboard history, file transfer and mobile clients remain on the [roadmap](docs/PRODUCT.md).
+The [analysis example](examples/push_analysis_alert.py) writes a separate file for `--import-rules`. Each price level has its own ID and receipt. Quotes use `/usr/bin/curl` over HTTPS to Tencent and Sina. These services receive the symbols you monitor. Quote availability and timing can vary. See the [market calendar](docs/CALENDAR.md) for the supported sessions and years. Chime cannot place trades.
+
+Phone access requires `/usr/bin/python3` 3.9+ and a connection to the desktop. It starts only when enabled. The [roadmap](docs/PRODUCT.md) covers native mobile clients, animated sprite packs, Verre, clipboard history and file transfer.
 
 ## Development
 
@@ -85,7 +91,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 # macOS and Linux
 python3 -m unittest discover -s examples
-python3 -m unittest discover -s scripts
+CHIME_TEST_BIN="$PWD/target/debug/chime-desktop" python3 -m unittest discover -s scripts
+# Optional mobile UI tests with Playwright and Chromium installed
+python3 scripts/check_phone_browser.py --bin target/debug/chime-desktop
 ```
 
 ## Contributing & Security

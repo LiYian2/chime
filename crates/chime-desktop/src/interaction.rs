@@ -558,3 +558,88 @@ fn a_person_can_review_cli_edits_and_deletions_inside_the_journal() {
     panel.click("每日进度");
     assert!(panel.labels().contains("这天还没有记录"));
 }
+
+#[test]
+fn watch_panel_adds_a_rule_pauses_locally_and_preserves_event_price_on_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::local(dir.path().to_owned());
+    let mut p = PanelTest::new(
+        Chime::new(profile.open(now_ms()).unwrap(), profile, None),
+        540.,
+        690.,
+        ui::light(),
+    );
+    p.click("盯盘");
+    p.snapshot("watch-empty");
+    p.click("添加价位");
+    p.type_in("证券代码", "510300");
+    p.type_in("名称（可选）", "示例 ETF");
+    p.type_in("目标价", "3.950");
+    p.snapshot("watch-edit");
+    p.click("保存价位");
+    assert_eq!(p.app.desk.data().alerts.len(), 1, "{}", p.labels());
+    assert_eq!(p.app.desk.data().alerts[0].target_price, 3.95);
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T10:27:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    p.app
+        .desk
+        .update_at("market", now - 5000, |w| {
+            let r = &mut w.alerts[0];
+            let signal = r.next_signal(3.98, now - 6000, "sina", now - 5000).unwrap();
+            r.trigger(signal, now - 5000);
+            Ok(())
+        })
+        .unwrap();
+    p.app.desk.quotes.insert(
+        "sh510300".to_owned(),
+        quotes::Quote {
+            symbol: "sh510300".into(),
+            name: "示例 ETF".into(),
+            price: 4.02,
+            at_ms: now - 3000,
+            source: "sina".into(),
+        },
+    );
+    p.draw();
+    p.snapshot("watch");
+    assert!(
+        p.labels().contains("4.020") && p.labels().contains("3.980"),
+        "{}",
+        p.labels()
+    );
+    p.click("知道了");
+    assert!(p.app.desk.data().alerts[0].acknowledged_at_ms.is_some());
+    let version = p.app.desk.data().journal.version();
+    p.click("暂停盯盘");
+    assert!(p.app.desk.data().preferences.market_paused);
+    assert_eq!(version, p.app.desk.data().journal.version());
+    p.click("恢复盯盘");
+    assert!(!p.app.desk.data().preferences.market_paused);
+    p.click("编辑价位");
+    p.click("向上接近");
+    p.click("保存价位");
+    let rule = &p.app.desk.data().alerts[0];
+    assert_eq!(rule.direction, chime_core::AlertDirection::SellAbove);
+    assert!(rule.signal.is_none());
+    assert!(rule.acknowledged_at_ms.is_none());
+    p.click("删除价位");
+    p.click("确认删除");
+    assert!(p.app.desk.data().alerts[0].deleted);
+}
+
+#[test]
+fn watch_draft_survives_an_alert_and_its_save_is_reachable_on_small_screens() {
+    let mut p = PanelTest::new(demo(), 470., 460., ui::dark());
+    p.click("盯盘");
+    p.click("添加价位");
+    p.type_in("证券代码", "159915");
+    p.type_in("目标价", "2.05");
+    p.snapshot("watch-small");
+    p.app.panel.show_market();
+    p.draw();
+    p.click("继续编辑");
+    p.click("保存价位");
+    assert_eq!(p.app.desk.data().alerts.len(), 2, "{}", p.labels());
+    assert_eq!(p.app.desk.data().alerts[1].target_price, 2.05);
+}

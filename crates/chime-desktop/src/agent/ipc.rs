@@ -5,6 +5,7 @@ use super::{Error, Request};
 use crate::{
     bridge,
     calendar::now_ms,
+    market::Market,
     replica::SyncConfig,
     workspace::{Desk, Profile},
 };
@@ -87,12 +88,22 @@ pub fn read_input(input: impl Read) -> Result<Vec<u8>, Error> {
     Ok(buf)
 }
 
-fn run(desk: &mut Desk, req: Request, live: bool, local: bool) -> Result<Value, Error> {
+fn run(
+    desk: &mut Desk,
+    req: Request,
+    market: Option<&Market>,
+    local: bool,
+) -> Result<Value, Error> {
     let has_key = req.request_id.is_some();
-    let mut out = super::execute(desk, req, now_ms())?;
+    let price_read = matches!(req.action.as_str(), "price.list" | "price.get");
+    let now = now_ms();
+    let mut out = super::execute(desk, req, now)?;
+    if price_read {
+        out["monitor"] = super::prices::monitor(desk, market, now);
+    }
     out["sync"] = if desk.data().sync == SyncConfig::Off {
         json!({"state":if desk.data().preferences.paused.is_some() {"paused"}else{"off"}})
-    } else if live {
+    } else if market.is_some() {
         json!({"state":"background"})
     } else if local || (!has_key && out["audit_id"].is_null()) {
         json!({"state":"local"})
@@ -120,7 +131,7 @@ pub fn submit(profile: &Profile, req: Request, local: bool) -> Result<Value, Err
             let mut desk = profile
                 .open(now_ms())
                 .map_err(|e| Error::new("workspace", e))?;
-            return run(&mut desk, req, false, local);
+            return run(&mut desk, req, None, local);
         }
         #[cfg(unix)]
         if let Some(stream) = unix::connect(&profile.dir) {
@@ -254,7 +265,7 @@ mod unix {
             owner.write_all(server.root.path().file_name().unwrap().as_encoded_bytes())?;
             Ok(server)
         }
-        pub fn drain(&self, desk: &mut Desk) {
+        pub fn drain(&self, desk: &mut Desk, market: &Market) {
             for Job {
                 req,
                 answer,
@@ -262,7 +273,7 @@ mod unix {
             } in self.jobs.try_iter()
             {
                 if Instant::now() < expires {
-                    let result = run(desk, req, true, false).unwrap_or_else(Error::json);
+                    let result = run(desk, req, Some(market), false).unwrap_or_else(Error::json);
                     let _ = answer.send(result);
                 }
             }
@@ -322,7 +333,7 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(desk.data().tasks.todos.is_empty());
-        s.drain(&mut desk);
+        s.drain(&mut desk, &Market::new(&profile.dir));
         assert_eq!(t.join().unwrap()["ok"], true);
         assert_eq!(desk.data().tasks.todos[0].title, "live");
         assert_eq!(desk.data().history()[0].audit.actor, "test");

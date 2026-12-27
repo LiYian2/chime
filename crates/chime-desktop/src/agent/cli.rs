@@ -95,6 +95,9 @@ fn invoke(args: &[OsString]) -> Result<Value, Error> {
             "actions":catalog()})),
         Command::Execute(req, local) => {
             let profile = Profile::load().map_err(|e| Error::new("workspace", e))?;
+            if req.action == "price.quote" {
+                return super::prices::lookup(req.params, &profile.dir);
+            }
             ipc::submit(&profile, req, local)
         }
     }

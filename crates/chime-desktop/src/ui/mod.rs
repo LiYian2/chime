@@ -4,6 +4,7 @@ mod journal;
 mod settings;
 mod sync;
 mod tasks;
+mod watch;
 
 use crate::{
     calendar::{heading, now_ms, short, Moment, MINUTE},
@@ -90,6 +91,7 @@ enum Page {
     Tasks,
     Journal,
     Alarms,
+    Market,
     Settings,
 }
 
@@ -101,6 +103,7 @@ pub(crate) struct Panel {
     day: Option<Date>,
     audit: audit::History,
     alarms: alarms::AlarmView,
+    watch: watch::View,
     error: Option<String>,
     saved: Option<(String, i64)>,
     packs: Option<Vec<chime_core::PetPack>>,
@@ -113,6 +116,10 @@ impl Panel {
     pub(crate) fn show_alarms(&mut self) {
         self.page = Page::Alarms;
         self.alarms.interrupt();
+    }
+    pub(crate) fn show_market(&mut self) {
+        self.page = Page::Market;
+        self.watch.interrupt();
     }
     fn result<T>(
         &mut self,
@@ -186,6 +193,7 @@ impl Chime {
                             group.item(Page::Tasks, "待办").icon(IconName::Checklist);
                             group.item(Page::Journal, "记录").icon(IconName::History);
                             group.item(Page::Alarms, "提醒").icon(IconName::Bell);
+                            group.item(Page::Market, "盯盘").icon(IconName::Wallet);
                             group.item(Page::Settings, "设置").icon(IconName::Settings);
                         });
                 });
@@ -221,6 +229,7 @@ impl Chime {
                 self.panel.tasks.key(),
                 self.panel.alarms.editing(),
                 self.panel.audit.show,
+                self.panel.watch.editing(),
             );
             ui.key(key, |ui| {
                 ui.scroll()
@@ -232,6 +241,7 @@ impl Chime {
                         Page::Tasks => self.tasks_ui(ui, now),
                         Page::Journal => self.journal_ui(ui, now),
                         Page::Alarms => self.alarms_ui(ui, now),
+                        Page::Market => self.market_ui(ui, now),
                         Page::Settings => self.settings_ui(ui, now),
                     });
             });
@@ -246,6 +256,9 @@ impl Chime {
                 .children(|ui| {
                     let action = match self.panel.page {
                         Page::Tasks => self.panel.tasks.save_action(),
+                        Page::Market if self.panel.watch.editing() => {
+                            Some(("目标价必填", "保存价位"))
+                        }
                         Page::Alarms if self.panel.alarms.editing() => {
                             Some(("提醒按本机时区安排", "保存提醒"))
                         }
@@ -257,6 +270,8 @@ impl Chime {
                         if ui.button(label).icon(IconName::Check).primary().clicked() {
                             if self.panel.page == Page::Tasks {
                                 self.submit_task_form(ui, now)
+                            } else if self.panel.page == Page::Market {
+                                self.submit_price(ui, now)
                             } else {
                                 self.submit_alarm(ui, now)
                             }

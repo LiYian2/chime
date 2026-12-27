@@ -2,7 +2,7 @@
 //! workspace. The result and optional retry receipt refer to the local commit.
 pub mod cli;
 pub mod ipc;
-mod prices;
+pub(crate) mod prices;
 mod reminders;
 mod tasks;
 #[cfg(test)]
@@ -207,13 +207,16 @@ pub fn execute(desk: &mut Desk, req: Request, now: i64) -> Result<Value, Error> 
     };
     if !write {
         let data = desk.data();
-        let result = match domain {
+        let mut result = match domain {
             "audit" => history(action, req.params, data),
             "price" => prices::read(action, req.params, data),
             "reminder" | "hpc" => reminders::read(action, req.params, data),
             _ => tasks::read(action, req.params, data),
         }
         .map_err(Error::invalid)?;
+        if domain == "price" {
+            prices::overlay(&mut result, &desk.quotes);
+        }
         return Ok(success(result, book.version(), None, false));
     }
     let actor = req.actor.expect("validated actor");

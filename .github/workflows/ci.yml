@@ -60,11 +60,15 @@ jobs:
       - name: Run Tests
         run: cargo test --workspace --locked
 
-      - name: Test price import and the optional SSH relay
-        if: runner.os != 'Windows'
-        run: |
-          python3 -m unittest discover -s examples -p 'test_*.py'
-          python3 -m unittest discover -s scripts -p 'test_*.py'
-
       - name: Build Desktop (debug smoke check)
         run: cargo build -p chime-desktop --locked
+
+      - name: Test price import, SSH relay and phone access
+        if: runner.os != 'Windows'
+        env:
+          CHIME_TEST_BIN: ${{ github.workspace }}/target/debug/chime-desktop
+        run: |
+          node --check mobile/app.js
+          node --check mobile/sw.js
+          python3 -m unittest discover -s examples -p 'test_*.py'
+          python3 -m unittest discover -s scripts -p 'test_*.py'

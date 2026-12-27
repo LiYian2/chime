@@ -1,17 +1,21 @@
 use super::parse;
-use crate::workspace::Workspace;
+use crate::{
+    market::Market,
+    workspace::{Desk, Workspace},
+};
 use chime_core::{price_delta::PriceDelta, tasks::TaskStamp, StockAlertRecord as Rule};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub(super) const OPS: &[(&str, bool, &str)] = &[
+    ("price.quote", false, "联网查询至多 50 个六位代码，传入 codes 数组。只读，不会触发提醒"),
     ("price.list", false, "列出价位规则，可选 code"),
     ("price.get", false, "读取一条价位规则，传入 id"),
     ("price.add", true, "新增价位，传入 code、direction、target_price，可选 id 和更新支持的字段"),
     ("price.delete", true, "删除价位规则，传入 id，保留删除记录"),
     ("price.ack", true, "确认提醒，传入 id 和 expected_triggered_at_ms，取自当前 triggered_at_ms"),
-    ("price.update", true, "传入 id，按需更新 code、market_symbol、direction、target_price、name、buffer_percent、planned_qty、thesis、tags、analysis_source、expires_at_ms、repeat_policy、is_enabled"),
+    ("price.update", true, "传入 id，按需更新 code、market_symbol、direction、target_price、name、buffer_percent、planned_qty、thesis、tags、analysis_source、expires_at_ms、repeat_policy、notify_on_target、is_enabled"),
 ];
 
 #[derive(Deserialize)]
@@ -92,6 +96,7 @@ fn definition(params: Value, old: Option<&Rule>, at: &TaskStamp) -> Result<Rule,
                 | "analysis_source"
                 | "expires_at_ms"
                 | "repeat_policy"
+                | "notify_on_target"
                 | "is_enabled"
         ) {
             return Err(format!("价位参数不支持写入 {key}"));
@@ -144,7 +149,7 @@ fn definition(params: Value, old: Option<&Rule>, at: &TaskStamp) -> Result<Rule,
     Ok(rule)
 }
 
-pub(super) fn write(
+pub(crate) fn write(
     action: &str,
     params: Value,
     w: &mut Workspace,
@@ -184,7 +189,7 @@ pub(super) fn write(
         "price.ack" => {
             let event: Acknowledge = parse(params)?;
             let previous = find(w, &event.id)?;
-            if !previous.is_enabled
+            if !previous.active_at(at.at_ms)
                 || previous.triggered_at_ms != Some(event.expected_triggered_at_ms)
                 || previous.acknowledged_at_ms.is_some()
             {
@@ -204,6 +209,114 @@ pub(super) fn write(
         delta.apply(&mut w.alerts)?;
     }
     Ok(json!({"id":id}))
+}
+
+/// Overlay a volatile, timestamped observation without changing the price
+/// that produced the last alert (kept in signal).
+pub(super) fn overlay(
+    out: &mut Value,
+    quotes: &std::collections::BTreeMap<String, crate::quotes::Quote>,
+) {
+    let one = |r: &mut Value| {
+        if let Some(q) = r["market_symbol"].as_str().and_then(|s| quotes.get(s)) {
+            if r["last_quote_at_ms"]
+                .as_i64()
+                .is_none_or(|old| q.at_ms >= old)
+            {
+                r["last_price"] = json!(q.price);
+                r["last_quote_at_ms"] = json!(q.at_ms);
+                r["quote_source"] = json!(q.source);
+                if r["name"] == "" {
+                    r["name"] = json!(q.name);
+                }
+            }
+        }
+    };
+    match out.as_array_mut() {
+        Some(rows) => rows.iter_mut().for_each(one),
+        None => one(out),
+    }
+}
+
+/// Only the owner of the desktop session has an active quote worker. A
+/// standalone CLI can still return the last receipt, even in trading hours.
+pub(crate) fn monitor(desk: &Desk, session: Option<&Market>, now: i64) -> Value {
+    let Some(market) = session else {
+        return json!({"state":"stopped"});
+    };
+    let data = desk.data();
+    let state = if data.preferences.market_paused {
+        "paused"
+    } else if !data.alerts.iter().any(|r| r.active_at(now)) {
+        "idle"
+    } else if let Ok(calendar) = &market.session {
+        if calendar.open(now) {
+            "active"
+        } else {
+            "closed"
+        }
+    } else {
+        "unavailable"
+    };
+    let next = if state == "closed" {
+        market
+            .session
+            .as_ref()
+            .ok()
+            .and_then(|c| c.next_open_ms(now))
+    } else {
+        None
+    };
+    json!({
+        "state": state, "market": market.status(now), "checked_at_ms": market.checked,
+        "next_open_ms": next, "server_ms": now,
+        "missing": market.missing, "error": market.error.is_some(),
+    })
+}
+
+/// Invoked by the requesting CLI process, never by the desktop writer.
+pub(super) fn lookup(params: Value, dir: &std::path::Path) -> Result<Value, super::Error> {
+    use super::Error;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query {
+        codes: Vec<String>,
+    }
+    let input: Query = parse(params).map_err(Error::invalid)?;
+    if !(1..=50).contains(&input.codes.len()) {
+        return Err(Error::invalid("请提供 1 至 50 个证券代码"));
+    }
+    let symbols = input
+        .codes
+        .iter()
+        .map(|c| symbol(c))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::invalid)?;
+    let cal = crate::market::calendar(dir).map_err(|e| Error::new("calendar", e))?;
+    let start = crate::calendar::now_ms();
+    let quotes = crate::quotes::fetch(&symbols, |t| {
+        !cal.open(start) || cal.fresh(crate::calendar::now_ms(), t)
+    })
+    .map_err(|e| Error::new("quotes", e))?;
+    let now = crate::calendar::now_ms();
+    let missing = symbols
+        .iter()
+        .filter(|s| !quotes.iter().any(|q| q.symbol == **s))
+        .collect::<Vec<_>>();
+    let results = quotes
+        .iter()
+        .map(|q| {
+            let mut row = json!(q);
+            row["fresh"] = json!(cal.fresh(now, q.at_ms));
+            row["trading_date"] = json!(crate::exchange::trading_date(q.at_ms));
+            row
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"ok":true,"action":"price.quote","result":results,"version":null,
+        "changed":false,"audit_id":null,"replayed":false,"sync":{"state":"local"},
+        "checked_at_ms":now,"market":cal.status(now),"missing":missing}),
+    )
 }
 
 #[cfg(test)]

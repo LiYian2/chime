@@ -74,9 +74,9 @@ jobs:
             cp target/${{ matrix.target }}/release/chime-desktop dist/${{ matrix.artifact }}/
             cp scripts/install-linux.sh crates/chime-desktop/assets/pet.png dist/${{ matrix.artifact }}/
           fi
-          cp scripts/chime_relay.py examples/push_analysis_alert.py dist/${{ matrix.artifact }}/
+          cp scripts/chime_relay.py scripts/chime_phone.py examples/push_analysis_alert.py dist/${{ matrix.artifact }}/
           cp README.md LICENSE dist/${{ matrix.artifact }}/
-          cp -R docs dist/${{ matrix.artifact }}/
+          cp -R docs mobile dist/${{ matrix.artifact }}/
           tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
 
       - name: Package (Windows)

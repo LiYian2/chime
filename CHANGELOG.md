@@ -6,6 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- Independent desktop monitoring of A-share and fund quotes, provider fallback, exchange holidays, per-level price alerts and a read-only `price.quote` CLI action.
+- Cross-device price alert handoff, acknowledgments bound to target revisions, local pause and optional separate notifications on reaching a target.
+- An opt-in browser companion with a loopback gateway for daily tasks, reading progress, reminder changes and price acknowledgments.
 - Local-first macOS and Ubuntu pairing over SSH, optional standalone Linux relay, offline edits, resumable synchronization, read receipts and reminder handoff.
 - A JSON CLI with conditional updates and idempotent retries, usable alongside a running desktop. Added a filterable change log, including deleted records.
 - Synced HPC defaults, per-level price rule IDs, separate acknowledgments and an explicit price import command.

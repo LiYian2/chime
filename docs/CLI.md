@@ -113,16 +113,31 @@ with tempfile.TemporaryDirectory() as folder:
 
 ### 价位和修改记录
 
+```sh
+chime-desktop cli price.quote '{"codes":["510300","159915"]}'
+chime-desktop cli price.list '{"code":"510300"}'
+chime-desktop cli audit.list '{"actor":"mobile"}'
+```
+
+`price.quote` 由当前命令进程联网查询，无需启动桌面端。它不修改工作区、写历史或触发提醒，`version` 为 `null`。结果包含 `symbol`、`name`、`price`、`source`、报价时间 `at_ms`、北京时间日期 `trading_date`（整数 YYYYMMDD）和 `fresh`。顶层返回检查时间 `checked_at_ms`、交易时段 `market` 和未取得报价的 `missing`。休市和过期数据的 `fresh` 为 `false`。没有可返回的报价时返回 `quotes` 错误，日历读取失败则返回 `calendar` 错误。
+
+`price.list` 和 `price.get` 不主动请求行情。桌面运行时会把内存中的较新报价合并到返回值的 `last_price`、`last_quote_at_ms` 和 `quote_source`，也会为无名称的标的补上名称。`signal.price` 始终表示上次触发时的报价。顶层 `monitor.state` 可为 `active`（交易时段已启用）、`closed`、`paused`、`idle`（没有有效规则）、`unavailable`（日历异常）或 `stopped`（桌面程序未运行）。检查时还应核对报价时间和 `monitor.missing`。
+
+有有效规则且处于休市时，`monitor.next_open_ms` 为下一次日历允许查询的时刻，未知时是 `null`。减去 `monitor.server_ms` 即桌面判断的剩余毫秒数，方便手机或脚本安排下次读取。
+
 | 操作 | 参数和行为 |
 | --- | --- |
+| `price.quote` | `codes`，含 1 至 50 个六位字符串的数组。只读，单独联网 |
 | `price.list` | 可选六位字符串 `code` |
 | `price.get` | 规则 `id` |
 | `price.add` | 六位字符串 `code`、`direction`（`buy_below` 或 `sell_above`）、正数 `target_price`。可自定非重复 `id`，每档一个 |
-| `price.update` | `id` 和要改的字段。支持证券代码、`market_symbol`、方向、目标价、`name`、`buffer_percent`、`planned_qty`、`thesis`、`tags`、`analysis_source`、`expires_at_ms`、`repeat_policy`、`is_enabled`。修改目标价或方向会清除旧触发和确认 |
+| `price.update` | `id` 和要改的字段。支持证券代码、`market_symbol`、方向、目标价、`name`、`buffer_percent`、`planned_qty`、`thesis`、`tags`、`analysis_source`、`expires_at_ms`、`repeat_policy`、`notify_on_target`、`is_enabled`。修改证券、目标价或方向会清除旧触发和确认 |
 | `price.delete` | `id`，保留删除记录且不复用旧 ID |
 | `price.ack` | `id`、`expected_triggered_at_ms`。使用当前规则的 `triggered_at_ms`，防止误确认另一条新事件 |
 | `audit.list` | 可按 `record_id`、`actor`、`request_id`、`action` 过滤。默认最近 30 条，`limit` 为 1 至 200。翻页用 `before` 传上页最后的修改 ID |
 | `audit.get` | 用修改记录的 `id` 查看来源、操作者、设备、时间和每项改动的 `before` 与 `after` |
+
+新增价位默认 `buffer_percent=1.5`、`repeat_policy="daily_once"`、`notify_on_target=false`。可选 `once` 或 `every30_min`，到价时需要再提醒一次可将 `notify_on_target` 设为 `true`。单独暂停一档用 `is_enabled=false`。[盯盘指南](MARKET.md)包含多档示例和提醒时机。
 
 进度和修改记录只追加。`changes` 记录写入当时看到的差异。若离线新增的提醒在合并时因待办关闭而自动撤销，`automatic` 单独标记这个结果。普通查询、失败写入和无变化重试不产生虚假修改记录。
 
@@ -132,4 +147,4 @@ with tempfile.TemporaryDirectory() as folder:
 
 CLI 使用本机账户的文件权限。正在运行的 macOS 或 Ubuntu 客户端通过本机私有 Unix 套接字接收请求。`actor` 是调用者声明的标签，不验证真实身份。此功能用于个人回溯，不能防止拥有工作区文件写权限的人篡改记录。
 
-启用[设备同步](SYNC.md)后，修改记录、删前内容和带编号写入的参数及结果会随历史同步。请勿把密码、令牌等填进参数或请求编号。CLI 不提供清除审计记录、获取 SSH 凭据、执行系统命令、读取剪贴板、获取实时行情或交易的接口。
+启用[设备同步](SYNC.md)后，修改记录、删前内容和带编号写入的参数及结果会随历史同步。请勿把密码、令牌等填进参数或请求编号。CLI 不提供清除审计记录、获取 SSH 凭据、执行系统命令、读取剪贴板或交易的接口。[手机连接](MOBILE.md)通过 `--phone` 显式启动，只允许一部分 CLI 操作。

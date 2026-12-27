@@ -1,0 +1,444 @@
+//! Each desktop observes the exchange. Only actual price alerts cross the wire.
+//! The UI is the sole journal writer. HTTPS and timeouts run on a worker.
+use crate::{
+    background::Background,
+    calendar::{now_ms, MINUTE},
+    exchange::Calendar,
+    quotes::{self, Quote},
+    workspace::{Desk, Workspace},
+};
+use chime_core::{format_price, PriceSignal, PriceStage, StockAlertRecord as Rule};
+use cpui::Waker;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+
+const PERIOD: i64 = 10_000;
+// One whole polling period, a provider fallback, and a sync round trip.
+const GRACE: i64 = 24_000;
+pub const SYSTEM_ID: &str = "chime-price";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Role {
+    Local,
+    Connecting,
+    Primary,
+    Backup,
+}
+
+#[derive(Clone)]
+struct Candidate {
+    symbol: String,
+    direction: chime_core::AlertDirection,
+    target: f64,
+    version: Option<String>,
+    quote: Quote,
+    seen: i64,
+}
+impl Candidate {
+    fn valid(&self, rule: &Rule, session: &Calendar, now: i64) -> Option<PriceSignal> {
+        let q = &self.quote;
+        if rule.market_symbol != self.symbol
+            || self.version != rule.target_version
+            || self.direction != rule.direction
+            || self.target != rule.target_price
+            || !session.fresh(now, q.at_ms)
+        {
+            return None;
+        }
+        rule.next_signal(q.price, q.at_ms, &q.source, now)
+    }
+    fn due(&self, rule: &Rule, session: &Calendar, role: Role, now: i64) -> i64 {
+        let target = match role {
+            Role::Local | Role::Primary => now,
+            Role::Connecting => self.seen.saturating_add(4_000),
+            Role::Backup => self.seen.saturating_add(GRACE),
+        };
+        // Shorten arbitration near lunch, expiry, market close or the end
+        // of a quote's lifetime. Revalidate after waking in every case.
+        let last = session
+            .last_valid_ms(self.quote.at_ms)
+            .min(rule.expires_at_ms.unwrap_or(i64::MAX));
+        target.min(last.saturating_sub(1_000))
+    }
+}
+
+#[derive(Default)]
+struct Book {
+    pending: BTreeMap<String, Candidate>,
+}
+
+/// One notification represents all levels in a batch, but each price level
+/// keeps an independent acknowledgment in the panel and in the journal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivery {
+    pub ids: Vec<String>,
+    pub title: String,
+    pub body: String,
+}
+impl Delivery {
+    fn new(hits: &[(&Rule, PriceSignal)]) -> Self {
+        let mut labels = Vec::new();
+        let mut ids = Vec::new();
+        for (r, s) in hits {
+            ids.push(r.id.clone());
+            let stage = match s.stage {
+                PriceStage::Near => "接近",
+                PriceStage::Reached if s.price == r.target_price => "已到",
+                PriceStage::Reached => "越过",
+            };
+            labels.push(format!(
+                "{} {} {}",
+                r.code,
+                stage,
+                format_price(r.target_price, &r.code)
+            ));
+        }
+        let title = if labels.len() == 1 {
+            let (r, s) = &hits[0];
+            format!(
+                "{}  ·  {}",
+                if r.name.is_empty() { &r.code } else { &r.name },
+                format_price(s.price, &r.code)
+            )
+        } else {
+            format!("{} 档价位提醒", labels.len())
+        };
+        let mut body = labels
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        if labels.len() > 3 {
+            body.push_str(&format!("  另有 {} 档", labels.len() - 3));
+        }
+        Self { ids, title, body }
+    }
+}
+
+impl Book {
+    fn observe(&mut self, w: &Workspace, session: &Calendar, q: &Quote, now: i64) {
+        if !session.fresh(now, q.at_ms) {
+            return;
+        }
+        for r in w.alerts.iter().filter(|r| r.market_symbol == q.symbol) {
+            let Some(signal) = r.next_signal(q.price, q.at_ms, &q.source, now) else {
+                // Retain a witnessed first crossing even if it was brief.
+                // A repeat, on the other hand, needs continued proximity.
+                if self.pending.get(&r.id).is_some_and(|p| {
+                    q.at_ms >= p.quote.at_ms
+                        && p.valid(r, session, now).is_some_and(|s| s.round > 0)
+                }) {
+                    self.pending.remove(&r.id);
+                }
+                continue;
+            };
+            let mut next = Candidate {
+                symbol: q.symbol.clone(),
+                target: r.target_price,
+                version: r.target_version.clone(),
+                direction: r.direction,
+                quote: q.clone(),
+                seen: now,
+            };
+            if let Some(prev) = self.pending.get(&r.id) {
+                if let Some(older) = prev.valid(r, session, now) {
+                    if older.stage > signal.stage || q.at_ms <= prev.quote.at_ms {
+                        continue;
+                    }
+                    next.seen = prev.seen;
+                }
+            }
+            self.pending.insert(r.id.clone(), next);
+        }
+    }
+    fn settle(
+        &mut self,
+        desk: &mut Desk,
+        session: &Calendar,
+        role: Role,
+        now: i64,
+    ) -> Result<(Option<Delivery>, Option<i64>), String> {
+        if self.pending.is_empty() {
+            return Ok((None, None));
+        }
+        let mut wake = None;
+        let mut ready = Vec::new();
+        let lookup: BTreeMap<_, _> = desk
+            .data()
+            .alerts
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        self.pending.retain(|id, p| {
+            let Some(&r) = lookup.get(id.as_str()) else {
+                return false;
+            };
+            let Some(signal) = p.valid(r, session, now) else {
+                return false;
+            };
+            let at = p.due(r, session, role, now);
+            if at <= now {
+                ready.push((r, signal));
+            } else {
+                wake = Some(wake.map_or(at, |a: i64| a.min(at)));
+            }
+            true
+        });
+        if ready.is_empty() {
+            return Ok((None, wake));
+        }
+        let notice = Delivery::new(&ready);
+        let mut fired: BTreeMap<_, _> = ready.into_iter().map(|(r, s)| (r.id.clone(), s)).collect();
+        desk.update_at("market", now, |w| {
+            for r in &mut w.alerts {
+                if let Some(signal) = fired.remove(&r.id) {
+                    r.trigger(signal, now);
+                }
+            }
+            Ok(())
+        })?;
+        for id in &notice.ids {
+            self.pending.remove(id);
+        }
+        Ok((Some(notice), wake))
+    }
+}
+
+struct Batch {
+    symbols: Vec<String>,
+    result: Result<Vec<Quote>, String>,
+}
+type Mailbox = Receiver<Batch>;
+
+fn fetch_async(symbols: Vec<String>, session: Calendar, wake: Waker) -> Result<Mailbox, String> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("chime-quotes".into())
+        .spawn(move || {
+            // A dropped receiver cancels further batches. One slow source cannot
+            // block the event loop or the synchronization/CLI worker.
+            for batch in symbols.chunks(50) {
+                let live = session.open(now_ms());
+                let msg = Batch {
+                    symbols: batch.to_vec(),
+                    result: quotes::fetch(batch, |t| !live || session.fresh(now_ms(), t)),
+                };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+                wake.wake();
+            }
+            drop(tx);
+            wake.wake();
+        })
+        .map_err(|_| "行情线程无法启动")?;
+    Ok(rx)
+}
+
+pub fn calendar(dir: &Path) -> Result<Calendar, String> {
+    Calendar::load(&dir.join("exchange-calendar.json"))
+}
+fn symbols(w: &Workspace, now: i64) -> Vec<String> {
+    w.alerts
+        .iter()
+        .filter(|r| r.active_at(now))
+        .map(|r| r.market_symbol.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub struct Market {
+    pub session: Result<Calendar, String>,
+    book: Book,
+    worker: Option<Mailbox>,
+    watch: Vec<String>,
+    known_revision: Option<usize>,
+    expires: Option<i64>,
+    next: i64,
+    retry: i64,
+    failures: u32,
+    pub missing: BTreeSet<String>,
+    pub error: Option<String>,
+    pub checked: Option<i64>,
+    manual: bool,
+    pub notice: Option<Delivery>,
+}
+impl Market {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            session: calendar(dir),
+            book: Book::default(),
+            worker: None,
+            watch: Vec::new(),
+            known_revision: None,
+            expires: None,
+            next: 0,
+            retry: 0,
+            failures: 0,
+            error: None,
+            checked: None,
+            missing: BTreeSet::new(),
+            manual: false,
+            notice: None,
+        }
+    }
+    pub fn loading(&self) -> bool {
+        self.worker.is_some() || self.manual
+    }
+    pub fn refresh(&mut self) {
+        self.manual = self.session.is_ok();
+    }
+    pub fn status(&self, now: i64) -> &'static str {
+        self.session.as_ref().map_or("日历异常", |c| c.status(now))
+    }
+    pub fn fresh(&self, now: i64, at: i64) -> bool {
+        self.session.as_ref().is_ok_and(|c| c.fresh(now, at))
+    }
+
+    /// Returns the next wakeup even when the pet and the main window are hidden.
+    pub fn tick(
+        &mut self,
+        desk: &mut Desk,
+        sync: &mut Background,
+        wake: Waker,
+        now: i64,
+    ) -> (Option<Delivery>, Option<i64>) {
+        let paused = desk.data().preferences.market_paused;
+        // UI frames are much more frequent than changes to the watch list.
+        // Avoid cloning and sorting all symbols while typing or dragging.
+        let revision = desk.data().journal.len();
+        if self.known_revision != Some(revision) || self.expires.is_some_and(|t| t <= now) {
+            let symbols = symbols(desk.data(), now);
+            self.known_revision = Some(revision);
+            self.expires = desk
+                .data()
+                .alerts
+                .iter()
+                .filter(|r| r.active_at(now))
+                .filter_map(|r| r.expires_at_ms)
+                .min();
+            if self.watch != symbols {
+                self.watch = symbols;
+                self.worker = None;
+                self.next = 0;
+                self.failures = 0;
+                self.error = None;
+                self.checked = None;
+                self.missing.clear();
+                desk.quotes
+                    .retain(|s, _| self.watch.binary_search(s).is_ok());
+            }
+        }
+        if paused || self.watch.is_empty() {
+            self.worker = None;
+            self.book.pending.clear();
+            self.manual = false;
+            self.next = 0;
+            self.error = None;
+            self.missing.clear();
+            self.failures = 0;
+            return (None, None);
+        }
+        let Ok(session) = self.session.as_ref() else {
+            return (None, None);
+        };
+        let open = session.open(now);
+        if !open {
+            self.book.pending.clear();
+        }
+        let was_waiting = !self.book.pending.is_empty();
+        while let Some(rx) = &self.worker {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    self.checked = Some(now);
+                    self.missing.extend(reply.symbols);
+                    match reply.result {
+                        Err(e) => self.error = Some(e),
+                        Ok(quotes) => {
+                            for q in quotes {
+                                if self.watch.binary_search(&q.symbol).is_err() {
+                                    continue;
+                                }
+                                self.missing.remove(&q.symbol);
+                                if desk.quotes.get(&q.symbol).is_some_and(|old| {
+                                    old.at_ms > q.at_ms
+                                        && (session.fresh(now, old.at_ms)
+                                            || !session.fresh(now, q.at_ms))
+                                }) {
+                                    continue;
+                                }
+                                self.book.observe(desk.data(), session, &q, now);
+                                desk.quotes.insert(q.symbol.clone(), q);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    if self.missing.len() >= self.watch.len() {
+                        self.failures = (self.failures + 1).min(3);
+                        self.next = now + (PERIOD << self.failures).min(MINUTE);
+                    } else {
+                        self.failures = 0;
+                    }
+                }
+            }
+        }
+        if self.worker.is_none() && (self.manual || (open && self.next <= now)) {
+            self.manual = false;
+            self.error = None;
+            self.missing.clear();
+            self.next = now + PERIOD;
+            match fetch_async(self.watch.clone(), session.clone(), wake) {
+                Ok(rx) => self.worker = Some(rx),
+                Err(e) => {
+                    self.error = Some(e);
+                    self.next = now + MINUTE;
+                }
+            }
+        }
+        if !open {
+            let next = session
+                .next_open_ms(now)
+                .into_iter()
+                .chain(self.expires)
+                .min();
+            return (None, next);
+        }
+        let mut next = self.next;
+        if self.worker.is_some() && next <= now {
+            next = now + PERIOD;
+        }
+        if let Some(expiry) = self.expires {
+            next = next.min(expiry);
+        }
+        let role = sync.market_role(desk, now);
+        if !was_waiting
+            && !self.book.pending.is_empty()
+            && matches!(role, Role::Backup | Role::Connecting)
+        {
+            sync.refresh();
+        }
+        if self.retry > now {
+            return (None, Some(next.min(self.retry)));
+        }
+        match self.book.settle(desk, session, role, now) {
+            Ok((notice, deadline)) => (notice, Some(deadline.map_or(next, |d| next.min(d)))),
+            Err(e) => {
+                self.error = Some(format!("价位提醒未保存，将重试。{e}"));
+                self.retry = now + 5_000;
+                (None, Some(self.retry))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -90,6 +90,25 @@ pub enum AlertRepeatPolicy {
     Every30Min,
 }
 
+/// Evidence for an actual notification. Routine market ticks never enter
+/// the shared journal. A legacy/imported trigger can lack this information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceStage {
+    Near,
+    Reached,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceSignal {
+    pub stage: PriceStage,
+    pub source: String,
+    pub quote_at_ms: i64,
+    pub price: f64,
+    pub round: u16,
+}
+
 /// Shared cross-device target-price alert produced by either the desktop app
 /// or an external analysis machine (e.g. a Python quant/research script).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,10 +138,19 @@ pub struct StockAlertRecord {
     pub expires_at_ms: Option<i64>,
     #[serde(default = "default_repeat_policy")]
     pub repeat_policy: AlertRepeatPolicy,
+    /// Created by the editing desktop when a price is retargeted. A later
+    /// return to the same numeric price must not inherit an old receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    /// Separately notify at the target after first approaching it.
+    #[serde(default)]
+    pub notify_on_target: bool,
     #[serde(default = "default_true")]
     pub is_enabled: bool,
     #[serde(default)]
     pub triggered_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<PriceSignal>,
     #[serde(default)]
     pub acknowledged_at_ms: Option<i64>,
     #[serde(default)]
@@ -141,7 +169,7 @@ fn default_buffer() -> f64 {
 }
 
 fn default_repeat_policy() -> AlertRepeatPolicy {
-    AlertRepeatPolicy::Every30Min
+    AlertRepeatPolicy::DailyOnce
 }
 
 fn default_true() -> bool {

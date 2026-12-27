@@ -1,0 +1,650 @@
+use super::*;
+use crate::{
+    agent::prices,
+    calendar::{stamp, DAY, HOUR},
+    workspace::Profile,
+};
+use serde_json::json;
+
+fn at() -> i64 {
+    chrono::DateTime::parse_from_rfc3339("2026-12-28T10:00:00+08:00")
+        .unwrap()
+        .timestamp_millis()
+}
+fn quote(t: i64, p: f64) -> Quote {
+    Quote {
+        symbol: "sh510300".into(),
+        name: "示例".into(),
+        price: p,
+        at_ms: t,
+        source: "tencent".into(),
+    }
+}
+fn seed(d: &mut Desk) -> Result<(), String> {
+    d.save(at() - 1000, |w, s| {
+        for (id, target) in [("A", 3.95), ("B", 3.85)] {
+            let rule = json!({
+                "id":id, "target_price":target, "code":"510300",
+                "buffer_percent":1.0, "direction":"buy_below"
+            });
+            prices::write("price.add", rule, w, s)?;
+        }
+        Ok(())
+    })
+}
+fn sync(from: &Desk, to: &mut Desk) {
+    to.receive(
+        &from
+            .data()
+            .journal
+            .since(&to.data().journal.heads())
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn online_pair_one_delivery_two_levels_and_independent_acknowledgment() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Profile::local(root.path().join("a")).open(at()).unwrap();
+    let b = Profile::local(root.path().join("b"));
+    let mut other = b.open(at()).unwrap();
+    seed(&mut a).unwrap();
+    sync(&a, &mut other);
+    let c = Calendar::default();
+    let mut primary = Book::default();
+    let mut backup = Book::default();
+    let t = at();
+    backup.observe(other.data(), &c, &quote(t, 3.88), t);
+    let (first, wait) = backup.settle(&mut other, &c, Role::Backup, t).unwrap();
+    assert_eq!(first, None);
+    assert_eq!(wait, Some(t + GRACE));
+    primary.observe(a.data(), &c, &quote(t + 10_000, 3.87), t + 10_100);
+    let delivery = primary
+        .settle(&mut a, &c, Role::Primary, t + 10_100)
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(delivery.ids, ["A", "B"]);
+    assert!(delivery.body.contains("3.950") && delivery.body.contains("3.850"));
+    sync(&a, &mut other);
+    assert_eq!(
+        backup
+            .settle(&mut other, &c, Role::Backup, t + GRACE)
+            .unwrap(),
+        (None, None)
+    );
+    other
+        .save(t + GRACE, |w, _| {
+            prices::write(
+                "price.ack",
+                json!({"id":"A","expected_triggered_at_ms":t+10_100}),
+                w,
+                &stamp(t + GRACE, "b"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sync(&other, &mut a);
+    assert!(!a.data().alerts[0].outstanding(t + GRACE));
+    assert!(a.data().alerts[1].outstanding(t + GRACE));
+    assert_eq!(
+        a.data()
+            .history()
+            .iter()
+            .filter(|r| r.audit.source == "market")
+            .count(),
+        1
+    );
+    drop(other);
+    let mut other = b.open(t + GRACE).unwrap();
+    backup.observe(other.data(), &c, &quote(t + 50_000, 3.83), t + 50_000);
+    assert_eq!(
+        backup
+            .settle(&mut other, &c, Role::Local, t + 50_000)
+            .unwrap(),
+        (None, None)
+    );
+    assert_eq!(a.data().alerts, other.data().alerts);
+}
+
+fn edit(d: &mut Desk, t: i64, params: serde_json::Value) {
+    d.save(t, |w, s| prices::write("price.update", params, w, s))
+        .unwrap();
+}
+
+#[test]
+fn failed_primary_hands_off_even_at_the_end_of_the_morning_or_closing_session() {
+    let c = Calendar::default();
+    for (offset, age, cutoff) in [
+        (0, 0, GRACE),
+        (0, 70_000, 20_000),
+        (89 * MINUTE + 50_000, 0, 11_000),
+        (5 * HOUR + 30_000, 0, 15_000),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut d = Profile::local(root.path().into()).open(at()).unwrap();
+        seed(&mut d).unwrap();
+        let mut b = Book::default();
+        let t = at() + offset;
+        b.observe(d.data(), &c, &quote(t - age, 3.96), t);
+        let (result, next) = b.settle(&mut d, &c, Role::Backup, t).unwrap();
+        assert!(result.is_none());
+        let wake = next.unwrap();
+        assert!(wake > t && wake <= t + cutoff);
+        let (sent, _) = b.settle(&mut d, &c, Role::Backup, wake).unwrap();
+        assert_eq!(sent.unwrap().ids, ["A"]);
+        assert!(b
+            .settle(&mut d, &c, Role::Local, wake + 10)
+            .unwrap()
+            .0
+            .is_none());
+    }
+}
+
+#[test]
+fn no_current_session_no_event_and_no_writes_for_routine_ticks() {
+    let c = Calendar::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut d = Profile::local(root.path().into()).open(at()).unwrap();
+    seed(&mut d).unwrap();
+    let initial = std::fs::read(d.path()).unwrap();
+    let t = at();
+    for (now, tick, price) in [
+        (t, t - 90_001, 3.88),
+        (t, t + 5001, 3.7),
+        (t, t, 4.02),
+        (t - DAY, t - DAY, 3.9),
+        (t + 2 * HOUR, t + 2 * HOUR, 3.95),
+        (t + 5 * HOUR, t + 5 * HOUR - 1000, 3.85),
+    ] {
+        let mut b = Book::default();
+        b.observe(d.data(), &c, &quote(tick, price), now);
+        assert_eq!(
+            b.settle(&mut d, &c, Role::Local, now).unwrap(),
+            (None, None)
+        );
+    }
+    assert_eq!(initial, std::fs::read(d.path()).unwrap());
+}
+
+#[test]
+fn a_changed_target_and_a_stale_ack_cannot_consume_a_new_event() {
+    let c = Calendar::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Profile::local(root.path().join("a")).open(at()).unwrap();
+    let mut b = Profile::local(root.path().join("b")).open(at()).unwrap();
+    seed(&mut a).unwrap();
+    let t = at();
+    let mut p = Book::default();
+    p.observe(a.data(), &c, &quote(t, 3.98), t);
+    p.settle(&mut a, &c, Role::Local, t).unwrap();
+    sync(&a, &mut b);
+    let initial = a.data().alerts[0].target_version.clone();
+    edit(&mut a, t + 2, json!({"id":"A","target_price":3.86}));
+    edit(&mut a, t + 3, json!({"id":"A","target_price":3.95}));
+    assert_ne!(initial, a.data().alerts[0].target_version);
+    p.observe(a.data(), &c, &quote(t + 10, 3.95), t + 10);
+    assert!(p
+        .settle(&mut a, &c, Role::Local, t + 10)
+        .unwrap()
+        .0
+        .is_some());
+    for n in 0..4 {
+        edit(
+            &mut b,
+            t + 5 + n,
+            json!({"id":"B","thesis":format!("备注 {n}")}),
+        );
+    }
+    b.save(t + 30, |w, s| {
+        prices::write(
+            "price.ack",
+            json!({"id":"A","expected_triggered_at_ms":t}),
+            w,
+            s,
+        )
+    })
+    .unwrap();
+    sync(&b, &mut a);
+    sync(&a, &mut b);
+    assert_eq!(a.data().alerts, b.data().alerts);
+    let latest = &a.data().alerts[0];
+    assert_eq!(latest.triggered_at_ms, Some(t + 10));
+    assert!(latest.outstanding(t + 35));
+}
+
+#[test]
+fn delayed_delivery_rechecks_deletion_expiry_rule_changes_and_live_price() {
+    let c = Calendar::default();
+    let root = tempfile::tempdir().unwrap();
+    let t = at();
+    for (n, update) in [
+        json!({"id":"A","target_price":3.83}),
+        json!({"id":"A","is_enabled":false}),
+        json!({"id":"A","expires_at_ms":t+3000}),
+        json!({"id":"A","buffer_percent":0}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut a = Profile::local(root.path().join(n.to_string()))
+            .open(at())
+            .unwrap();
+        seed(&mut a).unwrap();
+        let mut p = Book::default();
+        p.observe(a.data(), &c, &quote(t, 3.98), t);
+        assert!(p.settle(&mut a, &c, Role::Backup, t).unwrap().1.is_some());
+        edit(&mut a, t + 1, update);
+        assert_eq!(
+            p.settle(&mut a, &c, Role::Backup, t + GRACE).unwrap(),
+            (None, None)
+        );
+    }
+}
+
+#[test]
+fn an_unconfirmed_repeat_is_cancelled_if_price_moves_away_or_the_peer_acknowledges() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Profile::local(root.path().join("a")).open(at()).unwrap();
+    let mut b = Profile::local(root.path().join("b")).open(at()).unwrap();
+    seed(&mut a).unwrap();
+    let c = Calendar::default();
+    let t = at();
+    let later = t + 30 * MINUTE;
+    edit(
+        &mut a,
+        t - 100,
+        json!({"id":"A","repeat_policy":"every30_min"}),
+    );
+    let mut p = Book::default();
+    p.observe(a.data(), &c, &quote(t, 3.98), t);
+    p.settle(&mut a, &c, Role::Local, t).unwrap();
+    sync(&a, &mut b);
+    b.save(t + 10, |w, s| {
+        prices::write(
+            "price.ack",
+            json!({"id":"A","expected_triggered_at_ms":t}),
+            w,
+            s,
+        )
+    })
+    .unwrap();
+    p.observe(a.data(), &c, &quote(later, 3.98), later);
+    assert!(p
+        .settle(&mut a, &c, Role::Backup, later)
+        .unwrap()
+        .1
+        .is_some());
+    p.observe(a.data(), &c, &quote(later + 2, 4.02), later + 2);
+    assert_eq!(
+        p.settle(&mut a, &c, Role::Backup, later + GRACE).unwrap(),
+        (None, None)
+    );
+    p.observe(a.data(), &c, &quote(later + GRACE, 3.98), later + GRACE);
+    assert!(p
+        .settle(&mut a, &c, Role::Local, later + GRACE)
+        .unwrap()
+        .0
+        .is_some());
+    sync(&b, &mut a);
+    sync(&a, &mut b);
+    assert_eq!(a.data().alerts, b.data().alerts);
+    assert_eq!(a.data().alerts[0].acknowledged_at_ms, Some(t + 10));
+    assert_eq!(a.data().alerts[0].signal.as_ref().unwrap().round, 1);
+    p.observe(
+        a.data(),
+        &c,
+        &quote(t + HOUR + GRACE, 3.98),
+        t + HOUR + GRACE,
+    );
+    assert_eq!(
+        p.settle(&mut a, &c, Role::Local, t + HOUR + GRACE).unwrap(),
+        (None, None)
+    );
+}
+
+#[test]
+fn a_thesis_edit_does_not_invalidate_a_concurrent_receipt_even_with_a_later_timestamp() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Profile::local(root.path().join("a")).open(at()).unwrap();
+    let mut b = Profile::local(root.path().join("b")).open(at()).unwrap();
+    seed(&mut a).unwrap();
+    sync(&a, &mut b);
+    let t = at();
+    let c = Calendar::default();
+    let mut p = Book::default();
+    edit(&mut a, t + 5, json!({"id":"A","thesis":"补充理由"}));
+    edit(&mut b, t - 10, json!({"id":"B","thesis":"另一档"}));
+    p.observe(b.data(), &c, &quote(t, 3.98), t);
+    p.settle(&mut b, &c, Role::Local, t).unwrap();
+    sync(&b, &mut a);
+    sync(&a, &mut b);
+    assert_eq!(a.data().alerts, b.data().alerts);
+    assert!(a.data().alerts[0].outstanding(t + 10));
+    assert_eq!(a.data().alerts[0].thesis, "补充理由");
+}
+
+#[test]
+fn cli_exposes_monitor_state_without_starting_network_work_or_writing_to_disk() {
+    let path = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(path.path().into()).open(at()).unwrap();
+    let mut monitor = Market::new(path.path());
+    let status = |d: &Desk, m: Option<&Market>, t| prices::monitor(d, m, t);
+    assert_eq!(status(&desk, None, at())["state"], "stopped");
+    assert_eq!(status(&desk, Some(&monitor), at())["state"], "idle");
+    seed(&mut desk).unwrap();
+    let before = std::fs::read(desk.path()).unwrap();
+    assert_eq!(status(&desk, Some(&monitor), at() - DAY)["state"], "closed");
+    assert_eq!(
+        status(&desk, Some(&monitor), at() - DAY)["next_open_ms"],
+        at() - 30 * MINUTE
+    );
+    assert_eq!(status(&desk, Some(&monitor), at())["state"], "active");
+    assert!(!monitor.loading());
+    monitor.checked = Some(at());
+    assert_eq!(status(&desk, Some(&monitor), at())["checked_at_ms"], at());
+    assert_eq!(before, std::fs::read(desk.path()).unwrap());
+    desk.save(at(), |w, _| {
+        w.preferences.market_paused = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(&desk, Some(&monitor), at())["state"], "paused");
+}
+
+#[test]
+fn scheduler_cancels_pending_work_on_pause_and_does_not_poll_during_closure() {
+    let path = tempfile::tempdir().unwrap();
+    let mut desk = Profile::local(path.path().into()).open(at()).unwrap();
+    let mut monitor = Market::new(path.path());
+    let mut sync = Background::default();
+    let mut tick =
+        |m: &mut Market, d: &mut Desk, time| m.tick(d, &mut sync, Waker::new(|| {}), time);
+    assert_eq!(tick(&mut monitor, &mut desk, at()), (None, None));
+    seed(&mut desk).unwrap();
+    let closed = at() - DAY;
+    let (delivery, next) = tick(&mut monitor, &mut desk, closed);
+    assert!(delivery.is_none() && next.unwrap() > closed);
+    assert_eq!(next, Some(at() - 30 * MINUTE));
+    assert_eq!(monitor.watch, ["sh510300"]);
+    assert!(!monitor.loading());
+    let (tx, rx) = mpsc::channel();
+    monitor.worker = Some(rx);
+    tx.send(Batch {
+        symbols: monitor.watch.clone(),
+        result: Ok(vec![quote(at(), 3.95)]),
+    })
+    .unwrap();
+    desk.save(at(), |w, _| {
+        w.preferences.market_paused = true;
+        Ok(())
+    })
+    .unwrap();
+    monitor.refresh();
+    assert_eq!(tick(&mut monitor, &mut desk, at()), (None, None));
+    assert!(desk.quotes.is_empty() && !monitor.loading());
+    desk.save(at(), |w, _| {
+        w.preferences.market_paused = false;
+        Ok(())
+    })
+    .unwrap();
+    for id in ["A", "B"] {
+        edit(&mut desk, at(), json!({"id":id,"expires_at_ms":at()+1000}));
+    }
+    assert_eq!(tick(&mut monitor, &mut desk, at() + 1000), (None, None));
+    assert!(monitor.watch.is_empty());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn paired_trial(t: i64) -> Result<(Desk, bool, &'static str), String> {
+    use crate::replica::{validate_room, SyncConfig};
+    let env = |k: &str| std::env::var(k).map_err(|_| format!("missing {k}"));
+    let alias = env("CHIME_TRIAL_ALIAS")?;
+    let room = env("CHIME_TRIAL_GROUP")?;
+    validate_room(&room)?;
+    assert!(room.starts_with("trial-") && room.len() >= 12);
+    let primary = cfg!(target_os = "macos");
+    let side = if primary { "mac" } else { "ubuntu" };
+    let base = std::path::PathBuf::from(env("CHIME_TRIAL_ROOT")?);
+    assert!(base.is_absolute());
+    let profile = Profile::local(base.join(&room).join(side));
+    assert!(!profile.dir.exists(), "expected a fresh trial profile");
+    let mut d = profile.open(t)?;
+    d.configure(SyncConfig::relay(&alias, &room))?;
+    Ok((d, primary, side))
+}
+
+// Real transport, two real OS processes, reproducible prices during a session.
+// No quote injection path is compiled into a production binary.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "Run concurrently on macOS and Linux against the same fresh private trial group"]
+fn real_relay_failover() -> Result<(), String> {
+    use crate::bridge::Session;
+    use std::time::{Duration, Instant};
+    let t = at();
+    let (mut d, primary, side) = paired_trial(t)?;
+    let mut s = Session::new(d.data().sync.clone(), d.device_id())?;
+    let c = Calendar::default();
+    let mut b = Book::default();
+    let mut bg = Background::default();
+    let mut sent = Vec::new();
+    let mut armed = false;
+    let mut second = None;
+    let mut third = None;
+    let started = Instant::now();
+    if primary {
+        seed(&mut d)?;
+        d.save(t, |w, s| {
+            prices::write(
+                "price.add",
+                json!({"id":"C","code":"510300","direction":"buy_below","target_price":3.50}),
+                w,
+                s,
+            )
+        })?;
+    }
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(125),
+            "timed out: {side} {sent:?}"
+        );
+        let (batch, report) = s.run(&d.data().journal)?;
+        d.receive(&batch)?;
+        bg.report = Some(report);
+        let now = t + started.elapsed().as_millis() as i64;
+        let role = bg.market_role(&d, now);
+        if d.data().alerts.len() == 3 {
+            let rules = d.data().alerts.clone();
+            if primary {
+                if !armed && rules[1].thesis == "armed" {
+                    assert_eq!(role, Role::Primary);
+                    b.observe(d.data(), &c, &quote(now, 3.97), now);
+                    armed = true;
+                }
+                if rules[1].outstanding(now) {
+                    assert!(rules[0].acknowledged_at_ms.is_some());
+                    d.save(now, |w, s| {
+                        prices::write(
+                            "price.ack",
+                            json!({"id":"B","expected_triggered_at_ms":rules[1].triggered_at_ms}),
+                            w,
+                            s,
+                        )
+                    })?;
+                }
+                if rules[2].thesis == "ready" {
+                    assert_eq!(sent, ["A"]);
+                    assert_eq!(rules[1].signal.as_ref().unwrap().price, 3.86);
+                    println!("macOS delivered A only, Ubuntu delivered B with Mac online. Disconnecting.");
+                    break;
+                }
+            } else {
+                if !armed && role == Role::Backup {
+                    b.observe(d.data(), &c, &quote(now, 3.98), now);
+                    edit(&mut d, now, json!({"id":"B","thesis":"armed"}));
+                    armed = true;
+                }
+                if rules[0].outstanding(now) {
+                    assert!(armed && sent.is_empty());
+                    d.save(now, |w, s| {
+                        prices::write(
+                            "price.ack",
+                            json!({"id":"A","expected_triggered_at_ms":rules[0].triggered_at_ms}),
+                            w,
+                            s,
+                        )
+                    })?;
+                    second = Some(now);
+                    b.observe(d.data(), &c, &quote(now, 3.86), now);
+                }
+                if rules[1].acknowledged_at_ms.is_some() && rules[2].thesis.is_empty() {
+                    edit(&mut d, now, json!({"id":"C","thesis":"ready"}));
+                }
+                if rules[2].thesis == "ready" && role == Role::Connecting && third.is_none() {
+                    third = Some(now);
+                    b.observe(d.data(), &c, &quote(now, 3.50), now);
+                }
+            }
+            if let Some(delivery) = b.settle(&mut d, &c, role, now)?.0 {
+                assert_eq!(delivery.ids.len(), 1);
+                let id = delivery.ids[0].clone();
+                match id.as_str() {
+                    "A" => assert!(primary),
+                    "B" => {
+                        assert!(!primary);
+                        assert_eq!(role, Role::Backup);
+                        assert!(now - second.unwrap() >= GRACE);
+                    }
+                    "C" => {
+                        assert!(!primary);
+                        assert!(third.is_some());
+                    }
+                    _ => unreachable!(),
+                }
+                println!("{side} delivered {id} as {role:?} at +{} ms", now - t);
+                sent.push(id);
+            }
+            if third.is_some() && sent.len() >= 2 {
+                assert_eq!(sent, ["B", "C"]);
+                let history = d.data().history();
+                assert_eq!(
+                    history
+                        .iter()
+                        .filter(|r| r.audit.source == "market")
+                        .count(),
+                    3
+                );
+                let (_, last) = s.run(&d.data().journal)?;
+                assert!(last.sent > 0);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
+}
+
+// Uses the same workers and ordering as Chime's event loop. Collect the
+// notification instead of opening a window on either user's real desktop.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "Requires a fresh two-device trial, real network and CHIME_EXPECT_LIVE=0 or 1"]
+fn real_market_pair() -> Result<(), String> {
+    use std::time::{Duration, Instant};
+
+    let live = match std::env::var("CHIME_EXPECT_LIVE").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => return Err("choose CHIME_EXPECT_LIVE=0 (closed) or 1 (live)".into()),
+    };
+    let (mut d, primary, side) = paired_trial(now_ms())?;
+    let mut market = Market::new(d.path().parent().unwrap());
+    assert_eq!(market.session.as_ref().unwrap().open(now_ms()), live);
+    let mut bg = Background::default();
+    let (tx, rx) = mpsc::channel();
+    let wake = Waker::new(move || {
+        let _ = tx.send(());
+    });
+    let started = Instant::now();
+    let mut prints = BTreeSet::new();
+    let mut delivered = 0;
+    let mut observed = None;
+    let mut manual = false;
+    loop {
+        let now = now_ms();
+        assert!(started.elapsed() < Duration::from_secs(125),
+            "{side} timed out, prints={prints:?}, deliveries={delivered}, market={:?}, sync={:?} {:?}",
+            market.error, bg.error, bg.report);
+        bg.update(&mut d, wake.clone(), now);
+        if primary && d.data().alerts.is_empty() && bg.report.as_ref().is_some_and(|r| r.online) {
+            // A test-only level below any positive ETF print exercises the
+            // real signal path without a simulated tick or a brokerage API.
+            d.save(now, |w, s| {
+                let rule = json!({"id":"trial","code":"510300","direction":"sell_above","target_price":0.001});
+                prices::write("price.add",rule,w,s)
+            })?;
+        }
+        if !live && !manual && !d.data().alerts.is_empty() {
+            assert!(!market.loading());
+            market.refresh();
+            manual = true;
+        }
+        let (notice, _) = market.tick(&mut d, &mut bg, wake.clone(), now);
+        if let Some(n) = notice {
+            assert!(primary && live);
+            assert_eq!(n.ids, ["trial"]);
+            delivered += 1;
+        }
+        if let Some(q) = d.quotes.get("sh510300") {
+            let fresh = market.fresh(now, q.at_ms);
+            if !live || fresh {
+                assert_eq!(fresh, live);
+                if prints.insert(q.at_ms) {
+                    println!(
+                        "{side} independently read {} {} fresh={fresh} lag_ms={}",
+                        q.source,
+                        q.at_ms,
+                        now - q.at_ms
+                    );
+                }
+                observed.get_or_insert(now);
+            }
+        }
+        if !primary && live && observed.is_some() {
+            if let Some(rule) = d.data().alerts.first().filter(|r| r.outstanding(now)) {
+                let ack = json!({"id":"trial","expected_triggered_at_ms":rule.triggered_at_ms});
+                d.save(now, |w, s| prices::write("price.ack", ack, w, s))?;
+            }
+        }
+        bg.publish(&d);
+        let done = if live {
+            prints.len() >= 2
+                && observed.is_some_and(|start| now - start > GRACE + 1_000)
+                && d.data().alerts[0].acknowledged_at_ms.is_some()
+        } else {
+            !prints.is_empty() && !market.loading()
+        };
+        if done && !bg.checking && bg.report.as_ref().is_some_and(|r| r.confirmed) {
+            let history = d.data().history();
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|h| h.audit.source == "market")
+                    .count(),
+                usize::from(live)
+            );
+            assert_eq!(delivered, usize::from(primary && live));
+            assert_eq!(d.data().alerts[0].signal.is_some(), live);
+            assert_eq!(history.len(), if live { 3 } else { 1 });
+            println!(
+                "{side} verified {delivered} local deliveries and {} shared changes",
+                history.len()
+            );
+            break;
+        }
+        let _ = rx.recv_timeout(Duration::from_millis(250));
+    }
+    Ok(())
+}

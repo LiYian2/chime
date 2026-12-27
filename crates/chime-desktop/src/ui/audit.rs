@@ -73,6 +73,7 @@ impl History {
                         };
                         let who = match r.audit.source.as_str() {
                             "cli" => format!("CLI · {}", r.audit.actor),
+                            "market" => "行情提醒".into(),
                             "timer" => "计时器".into(),
                             "import" => "文件导入".into(),
                             _ => "桌面操作".into(),
@@ -141,7 +142,7 @@ fn detail(ui: &mut Ui<'_>, r: &Record<'_>) {
             for (name, value) in fields {
                 if matches!(
                     name.as_str(),
-                    "stamp" | "deleted" | "todo_id" | "reminder_id" | "step_id"
+                    "stamp" | "target_version" | "deleted" | "todo_id" | "reminder_id" | "step_id"
                 ) {
                     continue;
                 }
@@ -162,6 +163,8 @@ fn detail(ui: &mut Ui<'_>, r: &Record<'_>) {
                     "scheduled_ms" => "原定时间",
                     "status" => "状态",
                     "kind" => "内容",
+                    "notify_on_target" => "到价再提醒",
+                    "signal" => "触发报价",
                     "target_price" => "目标价",
                     "market_symbol" => "市场代码",
                     "direction" => "方向",
@@ -257,6 +260,16 @@ fn display(name: &str, value: &Value) -> String {
             _ => s,
         }
         .into(),
+        Value::Object(_) if name == "signal" => format!(
+            "{} · {} · {}",
+            if value["stage"] == "reached" {
+                "到价"
+            } else {
+                "接近"
+            },
+            value["price"],
+            value["source"].as_str().unwrap_or("")
+        ),
         Value::Object(_) if name == "kind" => kind(value),
         Value::Array(items) if name == "leads" => leads(items),
         Value::Array(items) => items

@@ -95,7 +95,10 @@ impl Profile {
         let file = self.dir.join("workspace.json");
         let store = LocalStore::open(&file, self.initial_device.as_deref())
             .map_err(|e| format!("无法读取或创建本机记录。{}\n{e}", file.display()))?;
-        let mut desk = Desk { store };
+        let mut desk = Desk {
+            store,
+            quotes: Default::default(),
+        };
         desk.data().sync.validate()?;
         if desk.data().journal.len() > 0 {
             desk.data().journal.replay()?;
@@ -131,6 +134,8 @@ pub struct Workspace {
 pub struct Preferences {
     pub show_pet: bool,
     pub notifications: bool,
+    #[serde(default)]
+    pub market_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<SyncConfig>,
 }
@@ -139,6 +144,7 @@ impl Default for Preferences {
         Self {
             show_pet: true,
             notifications: false,
+            market_paused: false,
             paused: None,
         }
     }
@@ -158,6 +164,9 @@ impl Workspace {
 
 pub struct Desk {
     pub(crate) store: LocalStore<Workspace>,
+    // Last observations belong to this process only. CLI clients can read the
+    // same prices as the panel without creating journal entries for every tick.
+    pub quotes: std::collections::BTreeMap<String, crate::quotes::Quote>,
 }
 impl Desk {
     pub fn data(&self) -> &Workspace {
@@ -321,6 +330,9 @@ impl Desk {
                 tags: vec![],
                 analysis_source: "demo".into(),
                 expires_at_ms: None,
+                target_version: None,
+                notify_on_target: false,
+                signal: None,
                 repeat_policy: AlertRepeatPolicy::DailyOnce,
                 is_enabled: true,
                 triggered_at_ms: Some(now),

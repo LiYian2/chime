@@ -1,12 +1,16 @@
 use super::*;
 use crate::workspace::home;
-use chime_core::{discover_petdex_packs, format_price, AlertDirection};
+use chime_core::discover_petdex_packs;
 
 impl Chime {
     pub(super) fn settings_ui(&mut self, ui: &mut Ui<'_>, now: i64) {
         let tray = self.platform.as_ref().is_some_and(|p| p.tray_available());
         let demo = self.profile.is_demo();
         self.sync_card(ui);
+        #[cfg(unix)]
+        if !demo {
+            self.phone_card(ui);
+        }
         ui.card().w_fill().gap(12).p(15).children(|ui| {
             section(ui, "桌宠与入口");
             let mut visible = self.desk.data().preferences.show_pet;
@@ -104,12 +108,77 @@ impl Chime {
                 }
             }
         });
-        if self.desk.data().alerts.iter().any(|a| !a.deleted) {
-            self.prices(ui, now);
-        }
         if ui.button("退出 Chime").outline().w_fill().clicked() {
             ui.quit();
         }
+    }
+
+    #[cfg(unix)]
+    fn phone_card(&mut self, ui: &mut Ui<'_>) {
+        ui.card().w_fill().p(15).gap(10).children(|ui| {
+            let mut stop = false;
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                section(ui, "手机访问");
+                ui.spacer();
+                if self.phone.is_some() {
+                    stop = ui.button("停止连接").small().outline().clicked();
+                } else if ui.button("开启手机连接").small().outline().clicked() {
+                    match crate::phone::Phone::start(&self.profile.dir, ui.waker()) {
+                        Ok(p) => {
+                            self.phone = Some(p);
+                            self.panel.error = None;
+                        }
+                        Err(e) => self.panel.error(e),
+                    }
+                }
+            });
+            if stop {
+                self.phone = None;
+            }
+            let Some(phone) = &mut self.phone else {
+                ui.text("在手机上记进度、改提醒、确认价位。需通过 SSH 转发本机端口 8765。")
+                    .muted()
+                    .text_sm();
+                return;
+            };
+            let Some(s) = &phone.session else {
+                ui.text("正在开启本机连接…").muted().text_sm();
+                return;
+            };
+            ui.text(format!(
+                "在手机 SSH 客户端将本地端口 {} 转发到这台电脑的 127.0.0.1:{}，再用手机浏览器打开",
+                s.port, s.port
+            ))
+            .text_sm();
+            ui.text(format!("http://127.0.0.1:{}/", s.port))
+                .selectable()
+                .font_medium();
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                if ui
+                    .button(if phone.reveal {
+                        "隐藏连接码"
+                    } else {
+                        "显示连接码"
+                    })
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    phone.reveal = !phone.reveal;
+                }
+                ui.spacer();
+                if ui.button("复制连接码").small().primary().clicked() {
+                    ui.copy_text(&s.token);
+                    self.panel.saved = Some(("连接码已复制，请勿分享".into(), now_ms() + 3200));
+                }
+            });
+            if phone.reveal {
+                ui.text(&s.token).text_sm().selectable();
+            }
+            ui.text("知道连接码且能访问此端口的人可以读写。停止连接或退出 Chime 后失效。")
+                .muted()
+                .text_sm();
+        });
     }
 
     fn notifications_enabled(&mut self, enabled: bool, now: i64) -> Result<(), String> {
@@ -123,67 +192,5 @@ impl Chime {
             w.preferences.notifications = enabled;
             Ok(())
         })
-    }
-
-    fn prices(&mut self, ui: &mut Ui<'_>, now: i64) {
-        let mut acknowledge = None;
-        ui.card().w_fill().gap(10).p(15).children(|ui| {
-            section(ui, "价位规则");
-            ui.text("这里显示已保存的规则和确认状态，尚未接入实时行情。")
-                .muted()
-                .text_sm();
-            for a in self.desk.data().alerts.iter().filter(|a| !a.deleted) {
-                ui.separator();
-                ui.text(format!("{}  ·  {}", a.code, a.name))
-                    .font_semibold();
-                let direction = match a.direction {
-                    AlertDirection::BuyBelow => "向下",
-                    AlertDirection::SellAbove => "向上",
-                };
-                ui.text(format!(
-                    "{}关注  {}  ·  接近范围 {}%",
-                    direction,
-                    format_price(a.target_price, &a.code),
-                    a.buffer_percent
-                ));
-                if !a.thesis.is_empty() {
-                    ui.text(&a.thesis).muted().text_sm();
-                }
-                if !a.analysis_source.is_empty() {
-                    ui.text(format!("来源  ·  {}", a.analysis_source))
-                        .text_sm()
-                        .muted();
-                }
-                if !a.planned_qty.is_empty() {
-                    ui.text(format!("计划数量  ·  {}", a.planned_qty))
-                        .text_sm()
-                        .muted();
-                }
-                if let Some(p) = a.last_price {
-                    ui.text(format!("记录价格  {}", format_price(p, &a.code)))
-                        .text_sm();
-                }
-                if a.acknowledged_at_ms.is_some() {
-                    ui.badge("已确认").success();
-                } else if a.triggered_at_ms.is_some()
-                    && a.is_enabled
-                    && ui.button("知道了").small().outline().clicked()
-                {
-                    acknowledge = Some(a.id.clone());
-                }
-            }
-        });
-        if let Some(id) = acknowledge {
-            let result = self.desk.save(now, |w, _| {
-                let a = w
-                    .alerts
-                    .iter_mut()
-                    .find(|a| a.id == id)
-                    .ok_or("找不到这条价位规则")?;
-                a.acknowledged_at_ms = Some(now);
-                Ok(())
-            });
-            self.panel.result(ui, result, "已确认价位提醒");
-        }
     }
 }

@@ -475,6 +475,25 @@ impl Desk {
         let device = self.device_id().to_owned();
         self.store.edit_with_previous(|before, w| {
             let (result, retry) = f(w)?;
+            if before.alerts != w.alerts {
+                // Allocate once at the writer, never on replay. A price moving
+                // from A to B and back to A is a new version even on the same day.
+                let previous: BTreeMap<_, _> = before.alerts.iter().map(|a| (&a.id, a)).collect();
+                for r in &mut w.alerts {
+                    match previous.get(&r.id) {
+                        Some(old) if !chime_core::price_delta::same_target(old, r) => {
+                            if r.target_version.is_none() || r.target_version == old.target_version
+                            {
+                                r.target_version = Some(Uuid::new_v4().to_string());
+                            }
+                        }
+                        None if r.target_version.is_none() => {
+                            r.target_version = Some(Uuid::new_v4().to_string())
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if !w.hpc.valid() {
                 return Err("HPC 默认时长或提前量无效".into());
             }
