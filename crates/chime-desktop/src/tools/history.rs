@@ -91,9 +91,17 @@ impl History {
     }
 }
 
-// Never keep a replayable authorization link, even as a masked entry. Look
-// across the entire copy because a link can arrive inside a larger message.
+// A replayable link or mobile pairing code may arrive inside a larger message.
+// Skip the whole copy so even a masked entry cannot restore the credential.
 fn carries_credential(text: &str) -> bool {
+    // The phone server emits 32 random bytes as 43 unpadded URL-safe characters.
+    if text.contains("\"sequence_key\"")
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .any(|part| part.len() == 43 || (part.starts_with("tk_") && part.len() >= 12))
+    {
+        return true;
+    }
     text.as_bytes().windows(7).any(|part| {
         matches!(part[0], b'#' | b'?' | b'&') && part[1..].eq_ignore_ascii_case(b"token=")
     }) || text
@@ -203,6 +211,43 @@ fn classify(text: &str) -> Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_pairing_codes_are_skipped_even_inside_messages() {
+        let mut history = History::default();
+        let code = format!("{}-9_", "Chime".repeat(8));
+        let now = SystemTime::now();
+        for text in [
+            code.clone(),
+            format!("  {code}\n"),
+            format!("Authorization: Bearer {code}"),
+            format!("本次连接码{code}，请复制"),
+            format!("phone={code}&next=1"),
+        ] {
+            assert!(!history.record(now, text));
+        }
+        assert_eq!(history.find("").count(), 0);
+    }
+
+    #[test]
+    fn push_settings_and_ntfy_credentials_are_never_replayable() {
+        let mut history = History::default();
+        let now = SystemTime::now();
+        let config = serde_json::json!({
+            "enabled": true,
+            "topic": "example-only".repeat(2),
+            "sequence_key": "01234567".repeat(4),
+        });
+        for text in [
+            config.to_string(),
+            format!("配置\n{}", serde_json::to_string_pretty(&config).unwrap()),
+            "tk_test-ONLY_test".to_owned(),
+            "Bearer tk_test-ONLY_test".to_owned(),
+        ] {
+            assert!(!history.record(now, text));
+        }
+        assert_eq!(history.find("").count(), 0);
+    }
 
     #[test]
     fn authorization_urls_and_bearer_values_never_enter_history_even_masked() {
