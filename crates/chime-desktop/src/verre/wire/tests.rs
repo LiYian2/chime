@@ -162,7 +162,7 @@ fn benchmark_fixture_exposes_only_synthetic_counts_and_removes_its_grant_on_exit
     use crate::verre::{auth, Monitor};
     use crate::{calendar::now_ms, Chime, Profile};
     use std::sync::mpsc;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = auth::private_test_dir();
     let path = dir.path().to_owned();
     let (tx, rx) = mpsc::channel();
     let ready = tx.clone();
@@ -235,7 +235,7 @@ fn background_reconnects_with_the_exchanged_session_and_forgetting_stops_it() {
     use cpui::Waker;
     use std::sync::mpsc;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = auth::private_test_dir();
     let path = dir.path();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();

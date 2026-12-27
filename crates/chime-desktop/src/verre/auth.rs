@@ -129,16 +129,50 @@ mod saved {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(super) fn private_test_dir() -> tempfile::TempDir {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(unix)]
     #[test]
+    fn group_writable_directories_block_saving_loading_and_forgetting() {
+        use std::{fs, io::ErrorKind, os::unix::fs::PermissionsExt};
+        let temp = private_test_dir();
+        let dir = temp.path();
+        let path = dir.join("verre.session");
+        let session = Session {
+            port: 47601,
+            session: "a".repeat(64),
+        };
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            save(dir, &session).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(!path.exists());
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        save(dir, &session).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(load(dir), Err(e) if e.kind() == ErrorKind::PermissionDenied));
+        assert_eq!(forget(dir).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn remembering_is_local_private_non_clobbering_and_reversible() {
         use std::fs;
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_test_dir();
         let dir = temp.path();
         let path = dir.join("verre.session");
         let local = Session {
