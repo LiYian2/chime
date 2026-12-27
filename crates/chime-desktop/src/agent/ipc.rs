@@ -91,15 +91,45 @@ pub fn read_input(input: impl Read) -> Result<Vec<u8>, Error> {
 fn run(
     desk: &mut Desk,
     req: Request,
-    market: Option<&Market>,
+    mut market: Option<&mut Market>,
     local: bool,
 ) -> Result<Value, Error> {
     let has_key = req.request_id.is_some();
-    let price_read = matches!(req.action.as_str(), "price.list" | "price.get");
+    let price_read = matches!(
+        req.action.as_str(),
+        "price.list" | "price.get" | "price.refresh"
+    );
     let now = now_ms();
-    let mut out = super::execute(desk, req, now)?;
+    let mut out = if req.action == "price.refresh" {
+        req.validate()?;
+        if req.params != json!({}) {
+            return Err(Error::invalid("刷新当前启用的价位无需参数"));
+        }
+        let m = market.as_deref_mut().ok_or_else(|| {
+            Error::new(
+                "desktop_required",
+                "请先打开 Chime 桌面端，或用 price.quote 单独查询",
+            )
+        })?;
+        if desk.data().preferences.market_paused
+            || !desk.data().alerts.iter().any(|r| r.active_at(now))
+        {
+            return Err(Error::new("inactive", "盯盘已暂停或没有启用的档位"));
+        }
+        if let Err(e) = &m.session {
+            return Err(Error::new("calendar", e.clone()));
+        }
+        let coalesced = m.loading();
+        if !coalesced {
+            m.refresh()
+        }
+        json!({"ok":true,"action":req.action,"result":{"coalesced":coalesced},
+          "changed":false,"audit_id":null,"replayed":false})
+    } else {
+        super::execute(desk, req, now)?
+    };
     if price_read {
-        out["monitor"] = super::prices::monitor(desk, market, now);
+        out["monitor"] = super::prices::monitor(desk, market.as_deref(), now);
     }
     out["sync"] = if desk.data().sync == SyncConfig::Off {
         json!({"state":if desk.data().preferences.paused.is_some() {"paused"}else{"off"}})
@@ -266,7 +296,7 @@ mod unix {
             owner.write_all(server.root.path().file_name().unwrap().as_encoded_bytes())?;
             Ok(server)
         }
-        pub fn drain(&self, desk: &mut Desk, market: &Market) {
+        pub fn drain(&self, desk: &mut Desk, market: &mut Market) {
             for Job {
                 req,
                 answer,
@@ -309,6 +339,56 @@ mod tests {
         }
     }
     #[test]
+    fn explicit_desktop_refresh_coalesces_never_unpauses_and_does_not_mutate_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let mut desk = Profile::local(root.path().to_owned())
+            .open(now_ms())
+            .unwrap();
+        let req = || Request {
+            action: "price.refresh".into(),
+            params: json!({}),
+            ..Default::default()
+        };
+        let mut market = Market::new(root.path());
+        assert_eq!(
+            run(&mut desk, req(), None, false).unwrap_err().code,
+            "desktop_required"
+        );
+        assert!(run(&mut desk, req(), Some(&mut market), false).is_err());
+        desk.save(now_ms(), |w, at| {
+            super::super::prices::write(
+                "price.add",
+                json!({"code":"510300","target_price":3.92,"direction":"buy_below"}),
+                w,
+                at,
+            )?;
+            w.preferences.market_paused = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(run(&mut desk, req(), Some(&mut market), false).is_err());
+        assert!(!market.loading());
+        desk.update(|w| {
+            w.preferences.market_paused = false;
+            Ok(())
+        })
+        .unwrap();
+        let before = desk.data().clone();
+        let mut unsafe_input = req();
+        unsafe_input.params = json!({"code":"600000"});
+        assert!(run(&mut desk, unsafe_input, Some(&mut market), false).is_err());
+        assert!(!market.loading());
+        for coalesced in [false, true] {
+            let result = run(&mut desk, req(), Some(&mut market), false).unwrap();
+            assert!(market.loading());
+            assert_eq!(result["monitor"]["loading"], true);
+            assert_eq!(result["result"]["coalesced"], coalesced);
+            assert_eq!(result["changed"], false);
+        }
+        assert_eq!(&before, desk.data());
+    }
+
+    #[test]
     fn headless_cli_without_a_display_and_gui_share_one_writer() {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::local(root.path().join("subdirectory".repeat(12)));
@@ -335,7 +415,7 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(desk.data().tasks.todos.is_empty());
-        s.drain(&mut desk, &Market::new(&profile.dir));
+        s.drain(&mut desk, &mut Market::new(&profile.dir));
         assert_eq!(t.join().unwrap()["ok"], true);
         assert_eq!(desk.data().tasks.todos[0].title, "live");
         assert_eq!(desk.data().history()[0].audit.actor, "test");

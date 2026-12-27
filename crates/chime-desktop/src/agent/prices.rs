@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 pub(super) const OPS: &[(&str, bool, &str)] = &[
     ("price.quote", false, "联网查询至多 50 个六位代码，传入 codes 数组。只读，不会触发提醒"),
+    ("price.refresh", false, "请求运行中的桌面端刷新启用的价位报价，合并在途查询。无参数"),
     ("price.list", false, "列出价位规则，可选 code"),
     ("price.get", false, "读取一条价位规则，传入 id"),
     ("price.add", true, "新增价位，传入 code、direction、target_price，可选 id 和更新支持的字段"),
@@ -268,7 +269,7 @@ pub(crate) fn monitor(desk: &Desk, session: Option<&Market>, now: i64) -> Value 
         None
     };
     json!({
-        "state": state, "market": market.status(now), "checked_at_ms": market.checked,
+        "state": state, "loading": market.loading(), "market": market.status(now), "checked_at_ms": market.checked,
         "next_open_ms": next, "server_ms": now,
         "missing": market.missing, "error": market.error.is_some(),
     })

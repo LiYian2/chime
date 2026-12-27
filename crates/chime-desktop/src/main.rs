@@ -518,7 +518,7 @@ impl App for Chime {
             self.background.update(&mut self.desk, app.waker(), now);
             #[cfg(unix)]
             if let Some(server) = &self.cli {
-                server.drain(&mut self.desk, &self.market);
+                server.drain(&mut self.desk, &mut self.market);
             }
         }
         if let Err(e) = self.bookmarks.reconcile(self.desk.data()) {

@@ -136,6 +136,8 @@ chime-desktop cli audit.list '{"actor":"mobile"}'
 
 `price.quote` 由当前命令进程联网查询，无需启动桌面端。它不修改工作区、写历史或触发提醒，`version` 为 `null`。结果包含 `symbol`、`name`、`price`、`source`、报价时间 `at_ms`、北京时间日期 `trading_date`（整数 YYYYMMDD）和 `fresh`。顶层返回检查时间 `checked_at_ms`、交易时段 `market` 和未取得报价的 `missing`。休市和过期数据的 `fresh` 为 `false`。没有可返回的报价时返回 `quotes` 错误，日历读取失败则返回 `calendar` 错误。
 
+`price.refresh` 让正在运行的桌面端异步刷新全部启用的档位，与面板里的「刷新报价」相同。已有查询时合并请求，`result.coalesced` 为 `true`。请用 `price.list` 检查 `monitor.loading`、`checked_at_ms` 和缺失项。暂停、没有启用档位或桌面端未启动时会拒绝刷新。刷新不会单独修改规则，交易时段内取得的新报价仍走正常提醒判断。
+
 `price.list` 和 `price.get` 不主动请求行情。桌面运行时会把内存中的较新报价合并到返回值的 `last_price`、`last_quote_at_ms` 和 `quote_source`，也会为无名称的标的补上名称。`signal.price` 始终表示上次触发时的报价。顶层 `monitor.state` 可为 `active`（交易时段已启用）、`closed`、`paused`、`idle`（没有有效规则）、`unavailable`（日历异常）或 `stopped`（桌面程序未运行）。检查时还应核对报价时间和 `monitor.missing`。
 
 有有效规则且处于休市时，`monitor.next_open_ms` 为下一次日历允许查询的时刻，未知时是 `null`。减去 `monitor.server_ms` 即桌面判断的剩余毫秒数，方便手机或脚本安排下次读取。
@@ -144,6 +146,7 @@ chime-desktop cli audit.list '{"actor":"mobile"}'
 | --- | --- |
 | `price.quote` | `codes`，含 1 至 50 个六位字符串的数组。只读，单独联网 |
 | `price.list` | 可选六位字符串 `code` |
+| `price.refresh` | 无参数。在 macOS 或 Ubuntu 请求桌面端刷新已启用的档位 |
 | `price.get` | 规则 `id` |
 | `price.add` | 六位字符串 `code`、`direction`（`buy_below` 或 `sell_above`）、正数 `target_price`。可自定非重复 `id`，每档一个 |
 | `price.update` | `id` 和要改的字段。支持证券代码、`market_symbol`、方向、目标价、`name`、`buffer_percent`、`planned_qty`、`thesis`、`tags`、`analysis_source`、`expires_at_ms`、`repeat_policy`、`notify_on_target`、`is_enabled`。修改证券、目标价或方向会清除旧触发和确认 |
