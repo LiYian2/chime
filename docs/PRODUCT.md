@@ -72,16 +72,20 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 
 旧版复用前要检查三处。`StockQuoteService.swift` 会用昨收补缺失现价，`AppState.swift` 的半小时复提没有重新核实当前报价和时段，`AShareMarketClock.swift` 只内置 2026 年休市表。交易日要按市场时区划分，并有更新日历的途径。
 
-**双机盯盘**　分析机负责维护和发布价位规则。每个运行中的桌面端保存规则，各自检查新鲜报价。两端联机时 Mac 优先提醒，Ubuntu 等待触发回执并在超时后接手。断联时优先避免漏报，可能重复提示。两端都退出时无法监测。交易日历、报价时间校验和普通报价缓存均在本机处理。
+**双机盯盘**　两端独立检查新鲜报价。Ubuntu 可由[后台服务](SYNC.md#ubuntu-后台盯盘和同步)常驻。两端联机时 Mac 优先提醒，Ubuntu 等待触发回执并在超时后接手。断联时可能重复提示。所有监测进程都退出时无法监测。交易日历、报价时间校验和普通报价缓存均在本机处理。
+
+**自动前十**　研究主机按有正负号的主档价差率从小到大维护最多十个自动档，负值越小越靠前。前十均为负时退出自动档，每天仅提醒查看研究库一次。手动规则始终独立。详见[选档与自动榜](RESEARCH.md#自动前十)。
 
 ### 4. 桌宠负责提示和召回，详细处理留在原工具
 
-- **Verre**　摘要可显示「运行 2 · 新完成 3 · 待处理 2」。展开后按 Agent 汇总待处理、待回答、未查阅失败和运行数量。操作交给 Verre。按根会话统计当前状态，完成数指上次查看后实际收到的正常结束轮次。连接断开要标明，避免误报全部完成。
+- **Codex**　可选[本机状态](CODEX.md)。共享服务可明确报告待批准和待回答。单独的 Hooks 只提供事件，无法确认审批是否仍在等待。状态仅在内存中保留，桌宠不代为处理。
+
+- **Verre**　摘要可显示「运行 2 · 新完成 3 · 待处理 2」。展开后按 Agent 和本次连接的编号列出待处理、待回答、未查阅失败和运行中的根会话。操作交给 Verre。按根会话统计当前状态，完成数指上次查看后实际收到的正常结束轮次。连接断开要标明，避免误报全部完成。
 - **文件中转**　从三个目录分别收集文件，一次拖出所选或全部，取消后保留。按引用去重，区分同名文件，原件移动时提示重新定位，清空只移除引用。[Cadence 的 Shelf](https://github.com/Yudegushi/Cadence/blob/581e5c4b8da2a5d1662cb2f93179651260d58174/README.md#L28-L44)可参考，跨目录整批拖到聊天窗口是 Chime 要额外验证的场景。
 - **剪贴板**　列表和搜索结果显示打码文字，明确点击才复制原文。尊重系统隐藏标记，默认跳过密码管理器。有风险的条目可仅在本机内存短时保留，过期清除。先做敏感判断，再识别证券代码，避免把六位验证码弹到桌面。不要将旧版含原文的完整本机备份直接用于同步。
 - **音乐（规划）**　有媒体在播放时再显示上一首、播放或暂停、下一首。借鉴 [Cadence 的悬停展开](https://github.com/Yudegushi/Cadence/blob/581e5c4b8da2a5d1662cb2f93179651260d58174/README.md#L19-L26)。该项目文档展示的是音频可视化和音量反馈，播放控制作为 Chime 的独立需求处理。
 
-[本机状态接入](VERRE.md)支持 Verre 0.8.7 和 0.8.8。[该版本的协议](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L113-L126)已有 `thread.completed` 事件，适合统计实际完成的轮次。用户授权后用 [`threads.active`](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L50-L52) 取当前摘要，再监听变化。仅凭 [`ThreadSummary`](https://github.com/EveningStudy/verre/blob/v0.8.7/apps/web/src/api/bindings/ThreadSummary.ts) 不能区分全部审批和提问。能获得必要的[请求类型](https://github.com/EveningStudy/verre/blob/v0.8.7/apps/web/src/api/bindings/RequestBody.ts)时再细分，否则统一显示「待处理」。不主动加载对话正文，也不替用户做审批。
+[本机状态接入](VERRE.md)支持 Verre 0.8.7、0.8.8 和 0.8.10。[该版本的协议](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L113-L126)已有 `thread.completed` 事件，适合统计实际完成的轮次。用户授权后用 [`threads.active`](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L50-L52) 取当前摘要，再监听变化。仅凭 [`ThreadSummary`](https://github.com/EveningStudy/verre/blob/v0.8.7/apps/web/src/api/bindings/ThreadSummary.ts) 不能区分全部审批和提问。能获得必要的[请求类型](https://github.com/EveningStudy/verre/blob/v0.8.7/apps/web/src/api/bindings/RequestBody.ts)时再细分，否则统一显示「待处理」。不主动加载对话正文，也不替用户做审批。
 
 ## 实现顺序
 
