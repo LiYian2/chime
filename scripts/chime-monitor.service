@@ -1,0 +1,27 @@
+[Unit]
+Description=Chime quotes and workspace synchronization
+StartLimitIntervalSec=0
+ConditionFileIsExecutable=%h/.local/lib/chime/chime-desktop
+ConditionPathExists=%h/.local/share/chime/workspace.json
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/chime/chime-desktop --data-dir %h/.local/share/chime --monitor
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+# The desktop shares this user's CLI socket in /tmp. Mount isolation in a
+# user unit can map root-owned OpenSSH drop-ins to nobody, making ssh reject
+# them. Keep the normal user namespace and SSH ownership checks intact.
+PrivateTmp=no
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=default.target

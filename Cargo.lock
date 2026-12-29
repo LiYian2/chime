@@ -535,6 +535,7 @@ dependencies = [
  "encoding_rs",
  "http",
  "image-webp",
+ "libc",
  "log",
  "objc2 0.5.3",
  "objc2-app-kit",

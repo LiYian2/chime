@@ -122,6 +122,39 @@ pub struct Background {
 }
 
 impl Background {
+    /// Owner-local progress, without host aliases, peer IDs or raw error text.
+    #[cfg(unix)]
+    pub(crate) fn status(&self, desk: &Desk, now: i64) -> serde_json::Value {
+        let checked = self.checked_at();
+        let report = self.report.as_ref();
+        let state = if desk.data().sync == SyncConfig::Off {
+            if desk.data().preferences.paused.is_some() {
+                "paused"
+            } else {
+                "off"
+            }
+        } else if self.error.is_some() {
+            "error"
+        } else if checked.is_none() || report.is_none() {
+            "connecting"
+        } else if checked.is_some_and(|t| !(0..=15_000).contains(&now.saturating_sub(t))) {
+            "stale"
+        } else {
+            "active"
+        };
+        let current = state == "active";
+        let pending = self.checking
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.queued != desk.data().journal.len());
+        serde_json::json!({
+            "state":state, "checked_at_ms":checked, "checking":pending,
+            "online":current && report.is_some_and(|r| r.online),
+            "confirmed":current && !pending && report.is_some_and(|r| r.confirmed),
+        })
+    }
+
     pub fn market_role(&self, desk: &Desk, now: i64) -> crate::market::Role {
         use crate::market::Role;
         if desk.data().sync == SyncConfig::Off || self.error.is_some() {

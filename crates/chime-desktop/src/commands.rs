@@ -44,6 +44,7 @@ pub fn handle() -> Result<bool, String> {
         a.to_string_lossy().starts_with("--sync-")
             || a == "--import-rules"
             || a == "--phone"
+            || a.to_string_lossy().starts_with("--monitor")
             || a == "--help"
     }) {
         return Ok(false);
@@ -71,6 +72,13 @@ pub fn handle() -> Result<bool, String> {
     let change = match options.as_slice() {
         [arg] if arg == "--help" => {
             println!("{HELP}");
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!("  --monitor                   无界面持续盯盘与同步，打开桌面时自动让位");
+            return Ok(true);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        [arg] if arg == "--monitor" => {
+            crate::monitor::run(Profile::load()?)?;
             return Ok(true);
         }
         #[cfg(unix)]
@@ -104,7 +112,11 @@ pub fn handle() -> Result<bool, String> {
     if profile.is_demo() {
         return Err("演示工作区不支持同步".into());
     }
-    let Some(_instance) = agent::ipc::claim(&profile.dir)? else {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _instance = agent::ipc::wait_for_owner(&profile.dir)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let Some(_instance) = agent::ipc::claim(&profile.dir)?
+    else {
         return Err("该工作区正在使用。请在设置里同步，或退出 Chime 后再操作。".into());
     };
     let mut desk = profile.open(now_ms())?;

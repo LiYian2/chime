@@ -9,6 +9,8 @@ mod exchange;
 #[cfg(test)]
 mod interaction;
 mod market;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod monitor;
 #[cfg(unix)]
 mod phone;
 mod platform;
@@ -103,7 +105,7 @@ struct Chime {
     phone: Option<phone::Phone>,
     #[cfg(unix)]
     cli: Option<agent::ipc::Server>,
-    owner: Option<std::fs::File>,
+    owner: Option<agent::ipc::Foreground>,
 }
 impl Chime {
     fn new(desk: Desk, profile: Profile, instance: Option<SingleInstance>) -> Self {
@@ -421,7 +423,7 @@ impl App for Chime {
             }
             #[cfg(unix)]
             if let Some(owner) = self.owner.as_ref().filter(|_| !self.profile.is_demo()) {
-                match agent::ipc::Server::start(owner, app.waker()) {
+                match agent::ipc::Server::start(&owner.writer, app.waker()) {
                     Ok(server) => self.cli = Some(server),
                     Err(e) => self.panel.error(format!("本机 CLI 连接未启用。{e}")),
                 }
@@ -524,7 +526,15 @@ impl App for Chime {
             self.background.update(&mut self.desk, app.waker(), now);
             #[cfg(unix)]
             if let Some(server) = &self.cli {
-                server.drain(&mut self.desk, &mut self.market);
+                if let Err(e) = server.drain(
+                    &mut self.desk,
+                    &mut self.market,
+                    &self.background,
+                    agent::ipc::Owner::Desktop,
+                ) {
+                    self.cli = None;
+                    self.panel.error(e);
+                }
             }
         }
         if let Err(e) = self.bookmarks.reconcile(self.desk.data()) {

@@ -1,6 +1,6 @@
 //! Only one writer owns a profile, including when different launchers provide
-//! different TMPDIR or XDG_RUNTIME_DIR values. A live GUI runs commands on its
-//! normal event loop. No additional TCP ports, polling or CLI daemon.
+//! different TMPDIR or XDG_RUNTIME_DIR values. A live desktop or monitor runs
+//! commands on its own event loop through the same private Unix socket.
 use super::{Error, Request};
 use crate::{
     bridge,
@@ -24,9 +24,9 @@ const LOCK: &str = ".chime-writer.lock";
 fn failed(e: io::Error) -> String {
     format!("无法访问工作区的写入锁。{e}")
 }
-pub fn claim(dir: &Path) -> Result<Option<File>, String> {
+fn lock_file(dir: &Path, name: &str) -> Result<File, String> {
     crate::workspace::create_profile_dir(dir).map_err(failed)?;
-    let path = dir.join(LOCK);
+    let path = dir.join(name);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -52,6 +52,11 @@ pub fn claim(dir: &Path) -> Result<Option<File>, String> {
             return Err("工作区写入锁必须是本账户独有的普通文件".into());
         }
     }
+    Ok(f)
+}
+
+pub fn claim(dir: &Path) -> Result<Option<File>, String> {
+    let f = lock_file(dir, LOCK)?;
     match f.try_lock() {
         Ok(()) => {
             f.set_len(0).map_err(failed)?;
@@ -62,12 +67,69 @@ pub fn claim(dir: &Path) -> Result<Option<File>, String> {
     }
 }
 
-/// A CLI commit can briefly own the file while the application is launching.
-pub fn wait_for_owner(dir: &Path) -> Result<File, String> {
+/// The desktop and explicit foreground management commands take priority.
+/// Drop the writer first so the service only resumes after the old session ends.
+pub struct Foreground {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub writer: File,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    _intent: File,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn service_lease(dir: &Path) -> Result<File, String> {
+    let lease = lock_file(dir, ".chime-monitor.lock")?;
+    match lease.try_lock() {
+        Ok(()) => Ok(lease),
+        Err(TryLockError::WouldBlock) => Err("此工作区已有后台盯盘服务。".into()),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn intent_file(dir: &Path) -> Result<File, String> {
+    lock_file(dir, ".chime-foreground.lock")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn foreground_requested(intent: &File) -> Result<bool, String> {
+    match intent.try_lock() {
+        Ok(()) => {
+            intent.unlock().map_err(failed)?;
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
+
+pub fn wait_for_owner(dir: &Path) -> Result<Foreground, String> {
     let start = Instant::now();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let intent = {
+        let intent = intent_file(dir)?;
+        // Let an overlapping service probe finish, but never wait indefinitely
+        // on an already active GUI when called by a management command.
+        loop {
+            match intent.try_lock() {
+                Ok(()) => break intent,
+                Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(180) => {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err("该工作区正在使用。请在设置里同步，或退出 Chime 后再操作。".into())
+                }
+                Err(TryLockError::Error(e)) => return Err(failed(e)),
+            }
+        }
+    };
     loop {
         if let Some(f) = claim(dir)? {
-            return Ok(f);
+            return Ok(Foreground {
+                writer: f,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                _intent: intent,
+            });
         }
         if start.elapsed() >= WAIT {
             return Err("工作区正在使用中。请等待命令结束后重新打开。".into());
@@ -108,7 +170,7 @@ fn run(
         let m = market.as_deref_mut().ok_or_else(|| {
             Error::new(
                 "desktop_required",
-                "请先打开 Chime 桌面端，或用 price.quote 单独查询",
+                "请先打开 Chime 桌面端或后台盯盘服务，或用 price.quote 单独查询",
             )
         })?;
         if desk.data().preferences.market_paused
@@ -175,10 +237,11 @@ pub fn submit(profile: &Profile, req: Request, local: bool) -> Result<Value, Err
 }
 
 #[cfg(unix)]
-pub use unix::Server;
+pub use unix::{Owner, Server};
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::background::Background;
     use std::{
         fs,
         io::Write,
@@ -193,6 +256,13 @@ mod unix {
         },
     };
     const SOCKET: &str = "channel";
+    #[derive(Clone, Copy, serde::Serialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Owner {
+        Desktop,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Headless,
+    }
     const PREFIX: &str = "chime-";
     const ERR: &str = "未收到桌面端回执。请检查修改记录，或使用原 request_id 重试。";
     pub(super) fn connect(dir: &Path) -> Option<UnixStream> {
@@ -296,15 +366,32 @@ mod unix {
             owner.write_all(server.root.path().file_name().unwrap().as_encoded_bytes())?;
             Ok(server)
         }
-        pub fn drain(&self, desk: &mut Desk, market: &mut Market) {
-            for Job {
-                req,
-                answer,
-                expires,
-            } in self.jobs.try_iter()
-            {
+        pub fn drain(
+            &self,
+            desk: &mut Desk,
+            market: &mut Market,
+            sync: &Background,
+            owner: Owner,
+        ) -> Result<(), String> {
+            loop {
+                let Job {
+                    req,
+                    answer,
+                    expires,
+                } = match self.jobs.try_recv() {
+                    Ok(job) => job,
+                    Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("本机 CLI 监听已退出。请重启 Chime。".into())
+                    }
+                };
                 if Instant::now() < expires {
-                    let result = run(desk, req, Some(market), false).unwrap_or_else(Error::json);
+                    let mut result =
+                        run(desk, req, Some(market), false).unwrap_or_else(Error::json);
+                    if let Some(monitor) = result.get_mut("monitor") {
+                        monitor["owner"] = json!(owner);
+                        monitor["sync"] = sync.status(desk, now_ms());
+                    }
                     let _ = answer.send(result);
                 }
             }
@@ -419,7 +506,14 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         thread::sleep(Duration::from_millis(150));
-        server.drain(&mut desk, &mut Market::new(&profile.dir));
+        server
+            .drain(
+                &mut desk,
+                &mut Market::new(&profile.dir),
+                &crate::background::Background::default(),
+                Owner::Desktop,
+            )
+            .unwrap();
         assert_eq!(t.join().unwrap()["error"]["code"], "deadline_elapsed");
         assert!(desk.data().alerts.is_empty());
         assert_eq!(before, fs::read(desk.path()).unwrap());
@@ -452,7 +546,13 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(desk.data().tasks.todos.is_empty());
-        s.drain(&mut desk, &mut Market::new(&profile.dir));
+        s.drain(
+            &mut desk,
+            &mut Market::new(&profile.dir),
+            &crate::background::Background::default(),
+            Owner::Desktop,
+        )
+        .unwrap();
         assert_eq!(t.join().unwrap()["ok"], true);
         assert_eq!(desk.data().tasks.todos[0].title, "live");
         assert_eq!(desk.data().history()[0].audit.actor, "test");

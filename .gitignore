@@ -13,6 +13,10 @@ Thumbs.db
 # Local runtime state & private user data (never commit!)
 workspace.json
 .chime-writer.lock
+.chime-foreground.lock
+.chime-monitor.lock
+codex.enabled
+.codex-hook.sock
 relay.json
 relay.sqlite3*
 host.lock
