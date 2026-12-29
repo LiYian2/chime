@@ -13,6 +13,35 @@ fn level() -> StockAlertRecord {
 }
 
 #[test]
+fn dropping_out_disarms_the_watch_without_clearing_the_pending_alert() {
+    let mut active = level();
+    active.auto_selected = Some(true);
+    let signal = active.next_signal(3.95, NOW, "tencent", NOW).unwrap();
+    active.trigger(signal, NOW);
+    let mut out = active.clone();
+    out.auto_selected = Some(false);
+    out.updated_at_ms = NOW + 1;
+    let removal =
+        PriceDelta::between(std::slice::from_ref(&active), std::slice::from_ref(&out)).unwrap();
+    let mut book = vec![active];
+    removal.apply(&mut book).unwrap();
+    assert_eq!(book[0], out);
+    assert!(!out.active_at(NOW + 1));
+    assert!(out.outstanding(NOW + 1));
+    assert!(out
+        .next_signal(3.94, NOW + DAY, "sina", NOW + DAY)
+        .is_none());
+    out.acknowledged_at_ms = Some(NOW + 2);
+    out.auto_selected = Some(true);
+    assert!(out.active_at(NOW + 3));
+    assert!(!out.outstanding(NOW + 3));
+    assert!(out.next_signal(3.94, NOW + 3, "sina", NOW + 3).is_none());
+    assert!(out
+        .next_signal(3.94, NOW + DAY, "sina", NOW + DAY)
+        .is_some());
+}
+
+#[test]
 fn approach_then_cross_stays_quiet_until_the_next_shanghai_day() {
     let mut r = level();
     assert_eq!(r.repeat_policy, AlertRepeatPolicy::DailyOnce);

@@ -12,18 +12,24 @@ use chime_core::{
 };
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Confirmation {
+    Delete,
+    Pin,
+}
+
 #[derive(Default)]
 pub(super) struct View {
     draft: Option<Form>,
     hidden: Option<Form>,
-    deleting: Option<Rule>,
+    confirm: Option<(Rule, Confirmation)>,
 }
 impl View {
     pub(super) fn draft_for_code(&mut self, code: &str) -> Result<(), String> {
         if self.draft.is_some() || self.hidden.is_some() {
             return Err("盯盘里有未保存的草稿，请先处理".into());
         }
-        self.deleting = None;
+        self.confirm = None;
         self.draft = Some(Form {
             code: code.into(),
             ..Form::new(None)
@@ -37,7 +43,7 @@ impl View {
         if self.draft.is_some() {
             self.hidden = self.draft.take();
         }
-        self.deleting = None;
+        self.confirm = None;
     }
 }
 struct Form {
@@ -516,7 +522,7 @@ impl Chime {
             .data()
             .alerts
             .iter()
-            .filter(|r| !r.deleted)
+            .filter(|r| !r.deleted && (r.auto_selected != Some(false) || r.outstanding(now)))
             .collect::<Vec<_>>();
         ordered.sort_by_key(|r| (!r.outstanding(now), !r.active_at(now), &r.code));
         if ordered.is_empty() {
@@ -558,7 +564,9 @@ impl Chime {
                         } else {
                             ui.text(&r.code).tabular_nums(true).muted();
                         }
-                        if !r.is_enabled {
+                        if r.auto_selected==Some(false) {
+                            ui.badge("已离榜 · 待确认").warning();
+                        } else if !r.is_enabled {
                             ui.badge("已停用");
                         } else if !r.active_at(now) {
                             ui.badge("已失效");
@@ -670,36 +678,59 @@ impl Chime {
                     if r.notify_on_target {
                         ui.text("到价时单独提醒").text_sm().muted();
                     }
+                    let source = if r.auto_selected.is_some() {
+                        "研究库 · 自动前十"
+                    } else if r.analysis_source.starts_with("research:") {
+                        "研究库 · 手动"
+                    } else {
+                        &r.analysis_source
+                    };
                     for (title, detail) in [
-                        ("", &r.thesis),
-                        ("来源  ·  ", &r.analysis_source),
-                        ("计划数量  ·  ", &r.planned_qty),
+                        ("", r.thesis.as_str()),
+                        ("来源  ·  ", source),
+                        ("计划数量  ·  ", r.planned_qty.as_str()),
                     ] {
                         if !detail.is_empty() {
                             ui.text(format!("{title}{detail}")).muted().text_sm();
                         }
                     }
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        if self
-                            .panel
-                            .watch
-                            .deleting
-                            .as_ref()
-                            .is_some_and(|v| v.id == r.id)
-                        {
-                            ui.text("删除后保留历史").text_sm().muted();
+                        if let Some((pin, unchanged)) = self.panel.watch.confirm.as_ref()
+                            .filter(|(v,_)| v.id==r.id)
+                            .map(|(v,kind)|(*kind==Confirmation::Pin, v==r)) {
+                            ui.text(if pin {
+                                "落榜后仍保留此档"
+                            } else if r.auto_selected.is_some() {
+                                "此档将不再自动加入"
+                            } else {
+                                "删除后保留历史"
+                            }).text_sm().muted();
                             ui.spacer();
                             if ui.button("取消").ghost().small().clicked() {
-                                self.panel.watch.deleting = None;
+                                self.panel.watch.confirm = None;
                             }
-                            if ui.button("确认删除").small().danger().clicked() {
-                                if self.panel.watch.deleting.as_ref() == Some(r) {
+                            let confirmed = if pin {
+                                ui.button("确认固定").small().primary().clicked()
+                            } else {
+                                ui.button("确认删除").small().danger().clicked()
+                            };
+                            if confirmed {
+                                if !unchanged {
+                                    self.panel.error("价位已更新，请重新确认。".into());
+                                } else if pin {
+                                    let row=json!({
+                                        "code":r.code,"market_symbol":r.market_symbol,"name":r.name,
+                                        "target_price":r.target_price,"direction":r.direction,
+                                        "buffer_percent":r.buffer_percent,"expires_at_ms":r.expires_at_ms,
+                                        "repeat_policy":r.repeat_policy,"notify_on_target":r.notify_on_target,
+                                        "analysis_source":r.analysis_source
+                                    });
+                                    action=Some(("price.add_many",json!({"rules":[row]}),"已固定为手动档"));
+                                } else {
                                     action =
                                         Some(("price.delete", json!({"id":r.id}), "价位已删除"));
-                                } else {
-                                    self.panel.error("价位已更新，请重新确认删除。".into());
                                 }
-                                self.panel.watch.deleting = None;
+                                self.panel.watch.confirm = None;
                             }
                             return;
                         }
@@ -712,7 +743,7 @@ impl Chime {
                             ));
                         }
                         ui.spacer();
-                        if ui
+                        if r.auto_selected.is_none() && ui
                             .button(if r.is_enabled { "停用" } else { "启用" })
                             .small()
                             .ghost()
@@ -724,7 +755,11 @@ impl Chime {
                                 "价位已更新",
                             ));
                         }
-                        if ui
+                        if r.auto_selected.is_some() {
+                            if ui.button("固定为手动").small().outline().clicked() {
+                                self.panel.watch.confirm=Some((r.clone(),Confirmation::Pin));
+                            }
+                        } else if ui
                             .button("编辑价位")
                             .disabled(self.panel.watch.hidden.is_some())
                             .small()
@@ -735,7 +770,7 @@ impl Chime {
                             ui.request_repaint();
                         }
                         if icon_button(ui, "删除价位", IconName::Trash) {
-                            self.panel.watch.deleting = Some(r.clone());
+                            self.panel.watch.confirm = Some((r.clone(),Confirmation::Delete));
                         }
                     });
                 });

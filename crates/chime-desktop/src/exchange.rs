@@ -302,6 +302,12 @@ impl Calendar {
         }
     }
 
+    /// New rankings need continuous trading. Already watched targets can
+    /// separately qualify for the final traded print.
+    pub fn continuous(&self, now_ms: i64) -> bool {
+        matches!(self.phase(now_ms), Phase::Morning | Phase::Afternoon)
+    }
+
     pub fn open(&self, now_ms: i64) -> bool {
         matches!(
             self.phase(now_ms),

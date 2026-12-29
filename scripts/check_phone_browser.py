@@ -219,6 +219,23 @@ def check_opening(page, token):
                 "quote_states": {"hk00386": "delayed", "sh510300": "closed"},
             }
         )
+        if len(replies) == 2:
+            reply["monitor"]["owner"] = "headless"
+            original = reply["result"][0]
+            reply["result"].extend(
+                [
+                    dict(original, id="ranking", name="当前主档", auto_selected=True),
+                    dict(original, id="old", name="旧榜主档", auto_selected=False),
+                    dict(
+                        original,
+                        id="still-pending",
+                        name="离榜待确认",
+                        triggered_at_ms=1000,
+                        acknowledged_at_ms=None,
+                        auto_selected=False,
+                    ),
+                ]
+            )
         replies.append(reply["monitor"]["state"])
         route.fulfill(json=reply)
 
@@ -236,6 +253,11 @@ def check_opening(page, token):
     expect(page.locator("#items")).to_contain_text("休市报价")
     with page.expect_response(lambda r: r.url.endswith("/api"), timeout=2500):
         page.clock.fast_forward(16000)
+    expect(page.locator("#items")).to_contain_text("后台盯盘中")
+    expect(page.locator("#items")).to_contain_text("自动前十")
+    expect(page.locator("#items")).to_contain_text("已离榜")
+    expect(page.locator("#items")).to_contain_text("离榜待确认")
+    expect(page.locator("#items")).not_to_contain_text("旧榜主档")
     page.locator("[data-page=tasks]").click()
     page.clock.fast_forward(90000)
     assert replies == ["closed", "active", "active"]

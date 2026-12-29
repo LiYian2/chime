@@ -545,7 +545,8 @@ function priceCard(rule) {
     active ? '待确认' : rule.acknowledged_at_ms != null ? '已确认' : '已启用';
   const card = element('article', null, active ? 'hot' : '');
   const hk = rule.market_symbol.startsWith('hk');
-  const symbol = rule.market_symbol.toUpperCase() + (hk ? ' · HKD' : '');
+  const origin = rule.auto_selected === true ? ' · 自动前十' : rule.auto_selected === false ? ' · 已离榜' : '';
+  const symbol = rule.market_symbol.toUpperCase() + (hk ? ' · HKD' : '') + origin;
   card.append(heading(rule.name || rule.code, symbol, status));
   const quote = element('dl', null, 'quote');
   const digits = hk || /^(50|51|52|53|55|56|57|58|15|16|18)/.test(rule.code) ? 3 : 2;
@@ -605,10 +606,12 @@ function priceCard(rule) {
 }
 
 function prices(rows) {
+  rows = rows.filter(rule => rule.auto_selected !== false || unconfirmed(rule));
   if (!rows.length) return empty('还没有价位规则', '在电脑端添加目标价后，这里就能查看各档提醒。');
   const m = cache.prices.monitor;
   const state = {
-    active: m?.error ? '桌面查询遇到问题，正在重试' : '桌面盯盘中，本页每 15 秒更新',
+    active: m?.error ? '行情查询遇到问题，正在重试' :
+      (m?.owner === 'headless' ? '后台' : '桌面') + '盯盘中，本页每 15 秒更新',
     closed: (m?.market || '休市') + '，显示上次报价',
     paused: '所连电脑已暂停盯盘',
     idle: '没有已启用且有效的价位',

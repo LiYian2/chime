@@ -359,6 +359,7 @@ impl Desk {
                 signal: None,
                 repeat_policy: AlertRepeatPolicy::DailyOnce,
                 is_enabled: true,
+                auto_selected: None,
                 triggered_at_ms: Some(now),
                 acknowledged_at_ms: None,
                 last_price: Some(2.148),

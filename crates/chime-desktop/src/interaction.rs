@@ -628,6 +628,86 @@ fn a_person_can_review_cli_edits_and_deletions_inside_the_journal() {
 }
 
 #[test]
+fn watch_panel_pins_an_auto_target_and_keeps_only_pending_drops_in_view() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::local(dir.path().to_owned());
+    let mut desk = profile.open(now_ms()).unwrap();
+    let rows = (1..=3)
+        .map(|i| {
+            json!({
+                "id":format!("auto-aa036003-3c87-48dd-b865-73bcf718383{i}"),
+                "code":format!("60000{i}"),"market_symbol":format!("sh60000{i}"),
+                "name":format!("示例主档{i}"),
+                "analysis_source":"research:172f9cc6-7770-465a-bff2-4337793b51d1",
+                "direction":"buy_below","target_price":8.0,"buffer_percent":0,"expires_at_ms":null
+            })
+        })
+        .collect::<Vec<_>>();
+    let reconcile = |desk: &mut workspace::Desk, rules: serde_json::Value| {
+        desk.save(now_ms(), |w, at| {
+            agent::prices::write("price.reconcile", json!({"rules":rules}), w, at)
+        })
+        .unwrap();
+    };
+    reconcile(&mut desk, json!(rows));
+    let mut p = PanelTest::new(Chime::new(desk, profile, None), 540., 960., ui::light());
+    p.click("盯盘");
+    assert!(
+        p.labels().contains("自动前十") && !p.labels().contains("编辑价位"),
+        "{}",
+        p.labels()
+    );
+    p.click("固定为手动");
+    p.click("确认固定");
+    let manual = p
+        .app
+        .desk
+        .data()
+        .alerts
+        .iter()
+        .find(|r| r.auto_selected.is_none())
+        .unwrap();
+    assert_eq!(manual.code, "600001");
+    assert_eq!(
+        manual.analysis_source,
+        rows[0]["analysis_source"].as_str().unwrap()
+    );
+    let now = now_ms();
+    p.app
+        .desk
+        .update_at("market", now, |w| {
+            let r = w.alerts.iter_mut().find(|r| r.code == "600002").unwrap();
+            let signal = r.next_signal(7.98, now - 2000, "sina", now).unwrap();
+            r.trigger(signal, now);
+            Ok(())
+        })
+        .unwrap();
+    reconcile(&mut p.app.desk, json!([]));
+    p.draw();
+    let labels = p.labels();
+    assert!(
+        labels.contains("编辑价位")
+            && labels.contains("已离榜")
+            && labels.contains("示例主档2")
+            && !labels.contains("示例主档3"),
+        "{labels}"
+    );
+    p.click("知道了");
+    assert!(!p.labels().contains("示例主档2") && p.labels().contains("示例主档1"));
+    assert_eq!(
+        p.app
+            .desk
+            .data()
+            .alerts
+            .iter()
+            .filter(|r| r.active_at(now))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn watch_panel_adds_a_rule_pauses_locally_and_preserves_event_price_on_ack() {
     let dir = tempfile::tempdir().unwrap();
     let profile = Profile::local(dir.path().to_owned());

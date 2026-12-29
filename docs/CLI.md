@@ -8,7 +8,7 @@ chime-desktop cli todo.list '{"is_completed":false}'
 chime-desktop cli audit.list '{"actor":"reader","limit":5}'
 ```
 
-`cli help` 返回机器可读的操作目录。每条命令输出一个 JSON 对象。可以在 macOS 或 Ubuntu 桌面版运行时调用，应用会接收请求并更新显示。桌面版关闭时，命令会自行打开本机工作区、完成操作并退出。无需图形会话。
+`cli help` 返回机器可读的操作目录。每条命令输出一个 JSON 对象。可以在 macOS 或 Ubuntu 桌面版或[后台盯盘服务](SYNC.md#ubuntu-后台盯盘和同步)运行时调用，请求会交给工作区的当前写入者。两者都关闭时，命令会自行打开本机工作区、完成操作并退出。无需图形会话。
 
 ## 读取今日微简报
 
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory() as folder:
 - `actor` 和 `request_id` 各允许 1 至 128 个 UTF-8 字节。重试时保持操作者、操作名、参数和请求编号一致。相同操作者用原编号换参数会得到 `request_conflict`。没有实际变化的带编号写入也会保留回执，不计入修改次数。
 - 另一台设备收到该回执后也能识别重试。两台完全断联时，重试应针对原设备。若在两端离线分别执行相同编号，重连时保留双方的实际写入，后续重试会报告冲突。用 `audit.list` 按 `actor` 和 `request_id` 核对。
 - 失败时退出码非零，检查 `error.code` 和 `error.message`。`invalid_request` 表示请求或查询无效，`write_failed` 表示修改没有提交，`workspace` 或 `busy` 表示本机工作区不可用。若为 `unconfirmed`，客户端未收到回执，请先查历史或使用原编号重试。单次请求上限 256 KiB。操作名、参数名和大小写必须匹配，拒绝重复字段。
-- 默认查询读本机已保存状态。`sync.state` 的 `off`、`paused`、`background` 分别表示关闭同步、暂停、由桌面后台处理。无界面写入保存后会尝试一次交换。`waiting` 表示已送到中转，`confirmed` 表示对方已读入，`pending` 表示本机已保存、联网后需再次同步。`local` 表示只做了本机操作。`--defer-sync` 可跳过无界面写入后的即时交换，之后的后台同步仍会发送这次修改。
+- 默认查询读本机已保存状态。`sync.state` 的 `off`、`paused`、`background` 分别表示关闭同步、暂停、由桌面或常驻服务处理。无界面写入保存后会尝试一次交换。`waiting` 表示已送到中转，`confirmed` 表示对方已读入，`pending` 表示本机已保存、联网后需再次同步。`local` 表示只做了本机操作。`--defer-sync` 可跳过无界面写入后的即时交换，之后的后台同步仍会发送这次修改。
 - 无界面时想先拉取最新记录，可以先运行 `chime-desktop --sync-once`。该命令会双向交换。持续定时提醒需要至少一个桌面端正在运行。
 
 ## 操作目录
@@ -129,6 +129,7 @@ with tempfile.TemporaryDirectory() as folder:
 ### 价位和修改记录
 
 ```sh
+chime-desktop cli price.sessions
 chime-desktop cli price.quote '{"codes":["510300","159915","00700"]}'
 chime-desktop cli price.list '{"code":"510300"}'
 chime-desktop cli audit.list '{"actor":"mobile"}'
@@ -138,20 +139,22 @@ chime-desktop cli audit.list '{"actor":"mobile"}'
 
 每个市场单独判定 `live`、`delayed`、`stale` 或 `closed`。只有实时且时段匹配的价格才有 `fresh=true` 和有效截止时间 `valid_until_ms`。休市时如能确定下次开盘时间则给出 `next_open_ms`。沪深北按六位、支持的港币柜台按五位数字字符串传入，保留前导零。不要对比不同币种的目标价。
 
-`price.refresh` 让正在运行的桌面端异步刷新全部启用的档位，与面板里的「刷新报价」相同。已有查询时合并请求，`result.coalesced` 为 `true`。请用 `price.list` 检查 `monitor.loading`、`checked_at_ms` 和缺失项。暂停、没有启用档位或桌面端未启动时会拒绝刷新。刷新不会单独修改规则，交易时段内取得的新报价仍走正常提醒判断。
+`price.refresh` 让正在运行的桌面端或后台服务异步刷新全部启用的档位，与面板里的「刷新报价」相同。已有查询时合并请求，`result.coalesced` 为 `true`。请用 `price.list` 检查 `monitor.loading`、`checked_at_ms` 和缺失项。暂停、没有启用档位或没有运行中的监测进程时会拒绝刷新。刷新不会单独修改规则，交易时段内取得的新报价仍走正常提醒判断。
 
-`price.list` 和 `price.get` 不主动请求行情。桌面运行时会把内存中的较新报价合并到返回值的 `last_price`、`last_quote_at_ms` 和 `quote_source`，也会为无名称的标的补上名称。`signal.price` 始终表示上次触发时的报价。顶层 `monitor.state` 可为 `active`（交易时段已启用）、`closed`、`paused`、`idle`（没有有效规则）、`unavailable`（日历异常）或 `stopped`（桌面程序未运行）。检查时还应核对报价时间和 `monitor.missing`。
+`price.list` 和 `price.get` 不主动请求行情。监测进程运行时会把内存中的较新报价合并到返回值的 `last_price`、`last_quote_at_ms` 和 `quote_source`，也会为无名称的标的补上名称。`signal.price` 始终表示上次触发时的报价。顶层 `monitor.state` 可为 `active`（交易时段已启用）、`closed`、`paused`、`idle`（没有有效规则）、`unavailable`（日历异常）或 `stopped`（当前没有运行监测进程）。检查时还应核对报价时间和 `monitor.missing`。
 
 有有效规则且处于休市时，`monitor.next_open_ms` 为下一次日历允许查询的时刻，未知时是 `null`。减去 `monitor.server_ms` 即桌面判断的剩余毫秒数，方便手机或脚本安排下次读取。
 
 | 操作 | 参数和行为 |
 | --- | --- |
+| `price.sessions` | 无参数。只读本机交易日历，返回 `checked_at_ms` 和四个市场各自的 `open`、`continuous`、`status` 与 `next_open_ms`，不建工作区、不查行情 |
 | `price.quote` | `codes`，含 1 至 50 个代码字符串的数组。只读，单独联网 |
-| `price.list` | 可选 `code` 与 `include_deleted`。桌面运行时可查 `monitor.quote_states` 中各证券的状态 |
-| `price.refresh` | 无参数。在 macOS 或 Ubuntu 请求桌面端刷新已启用的档位 |
+| `price.list` | 可选 `code`、`include_deleted` 与 `include_dormant`。监测进程运行时可查 `monitor.quote_states` 中各证券的状态 |
+| `price.refresh` | 无参数。在 macOS 或 Ubuntu 请求监测进程刷新已启用的档位 |
 | `price.get` | 规则 `id` |
 | `price.add` | 字符串 `code`、`direction`（`buy_below` 或 `sell_above`）、正数 `target_price`。可自定非重复 `id`，每档一个 |
 | `price.add_many` | `rules` 数组，每项使用 `price.add` 参数。1 至 24 档一并提交，任何冲突整批取消，返回 `result.ids` 和一份审计回执 |
+| `price.reconcile` | 研究主机专用。以 `rules` 中的 0 至 10 个不同标的主档更新自动集合。返回 `ids` 与 `skipped`，不会改删手动规则 |
 | `price.update` | `id` 和要改的字段。支持证券代码、`market_symbol`、方向、目标价、`name`、`buffer_percent`、`planned_qty`、`thesis`、`tags`、`analysis_source`、`expires_at_ms`、`repeat_policy`、`notify_on_target`、`is_enabled`。修改证券、目标价或方向会清除旧触发和确认 |
 | `price.delete` | `id`，保留删除记录且不复用旧 ID |
 | `price.ack` | `id`、`expected_triggered_at_ms`。使用当前规则的 `triggered_at_ms`，防止误确认另一条新事件 |
@@ -160,7 +163,15 @@ chime-desktop cli audit.list '{"actor":"mobile"}'
 
 新增价位默认 `buffer_percent=1.5`、`repeat_policy="daily_once"`、`notify_on_target=false`。可选 `once` 或 `every30_min`，到价时需要再提醒一次可将 `notify_on_target` 设为 `true`。单独暂停一档用 `is_enabled=false`。[盯盘指南](MARKET.md)包含多档示例和提醒时机。
 
-批量写入可通过 `cli -` 在请求顶层设置 `deadline_ms`（Unix 毫秒）。桌面队列超过期限时拒绝新写入，返回 `deadline_elapsed`。同一操作者和请求编号的成功回执仍可查询。研究库提交会携带工作区版本、请求编号和截止时间。研究库选档采用到价、缓冲 0%、每日一次。
+批量写入可通过 `cli -` 在请求顶层设置 `deadline_ms`（Unix 毫秒）。队列超过期限时拒绝新写入，返回 `deadline_elapsed`。同一操作者和请求编号的成功回执仍可查询。研究库手动选档会携带工作区版本、请求编号和截止时间，采用到价、缓冲 0%、每日一次。
+
+运行中的监测进程会在 `monitor.owner` 报告 `desktop` 或 `headless`。可通过 `monitor.sync` 核对同步运行情况，`online` 反映连接，`confirmed` 表示对端已确认读入。价位为空时 `monitor.state` 为 `idle`，同步仍可正常运行。
+
+### 研究主机自动档
+
+手动档省略 `auto_selected`，自动档为 `true`（当前纳入）或 `false`（已退出）。`price.list` 默认隐藏没有待确认事件的落榜档位，设 `include_dormant: true` 查看。包含删除记录时也会列出落榜档位。自动档不接受 `price.update`，可在桌面固定为手动，或删除该自动档以排除同一目标。
+
+`price.reconcile` 由[主机自动榜](RESEARCH.md#自动前十)调用，要求 `actor` 为 `research-top10`，同时传入 `if_version` 和 `deadline_ms`，不接受 `request_id`。操作者标签用于审计，本机权限仍由操作系统账户控制。每档必须有 `id`（`auto-` 加 UUID）、`analysis_source`（`research:` 加 UUID）、`market_symbol`、`code`、`direction`、`target_price`、`buffer_percent`（0）和 `expires_at_ms`（可为 null），可选 `name`。空集合会退出全部自动档。只有实际变更才新增修改记录。浏览器不能直接调用此接口。
 
 进度和修改记录只追加。`changes` 记录写入当时看到的差异。若离线新增的提醒在合并时因待办关闭而自动撤销，`automatic` 单独标记这个结果。普通查询、失败写入和无变化重试不产生虚假修改记录。
 

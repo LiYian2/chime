@@ -96,6 +96,25 @@ fn invoke(args: &[OsString]) -> Result<Value, Error> {
             "actions":catalog()})),
         Command::Execute(req, local) => {
             let profile = Profile::load().map_err(|e| Error::new("workspace", e))?;
+            if req.action == "price.sessions" {
+                if req.params != json!({}) {
+                    return Err(Error::invalid("查询交易时段无需参数"));
+                }
+                let calendar =
+                    crate::market::calendar(&profile.dir).map_err(|e| Error::new("calendar", e))?;
+                let now = crate::calendar::now_ms();
+                let venue = |symbol: &str| {
+                    let day = calendar.for_symbol(symbol);
+                    json!({"open":day.open(now), "continuous":day.continuous(now),
+                        "status":day.status(now), "next_open_ms":day.next_open_ms(now)})
+                };
+                let mainland = venue("sh");
+                return Ok(json!({"action":"price.sessions","ok":true,
+                    "changed":false,"version":null,"audit_id":null,"replayed":false,
+                    "sync":{"state":"local"},"result":{"checked_at_ms":now,"markets":{
+                    "XSHG":mainland,"XSHE":mainland,"XBSE":mainland,"XHKG":venue("hk")
+                }}}));
+            }
             if req.action == "price.quote" {
                 return super::prices::lookup(req.params, &profile.dir);
             }

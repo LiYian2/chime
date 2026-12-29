@@ -636,6 +636,148 @@ mod intermittent {
         b.configure(SyncConfig::host("main")).unwrap();
         (tmp, a, b)
     }
+    const TOP: &str = "auto-aa036003-3c87-48dd-b865-73bcf718383e";
+    fn level() -> serde_json::Value {
+        serde_json::json!({
+            "id":TOP,"analysis_source":"research:69106346-d19e-42cf-a20b-36ea6bca02fe",
+            "code":"00386","market_symbol":"hk00386","direction":"buy_below",
+            "target_price":4.645,"buffer_percent":0,"expires_at_ms":null})
+    }
+    fn select(d: &mut Desk, at: i64, enabled: bool) {
+        let rules = if enabled { vec![level()] } else { vec![] };
+        let request = serde_json::from_value(serde_json::json!({
+            "action":"price.reconcile","actor":"research-top10","deadline_ms":at+5000,
+            "if_version":d.data().journal.version(),"params":{"rules":rules}
+        }))
+        .unwrap();
+        crate::agent::execute(d, request, at).unwrap();
+    }
+    fn hit(d: &mut Desk, at: i64) {
+        d.update_at("market", at, |w| {
+            let r = w.alerts.iter_mut().find(|r| r.id == TOP).unwrap();
+            let signal = r.next_signal(4.640, at, "sina", at).unwrap();
+            r.trigger(signal, at);
+            Ok(())
+        })
+        .unwrap();
+    }
+    fn acknowledge(d: &mut Desk, actor: &str) {
+        let ack = serde_json::from_value(serde_json::json!({
+            "action":"price.ack", "actor":actor,
+            "params":{"id":TOP,"expected_triggered_at_ms":101}
+        }))
+        .unwrap();
+        crate::agent::execute(d, ack, 103).unwrap();
+    }
+
+    #[test]
+    fn out_of_rank_signal_can_be_acknowledged_and_survives_reentry_on_both_peers() {
+        let (_tmp, mut mac, mut host) = pair();
+        select(&mut host, 100, true);
+        hit(&mut host, 101);
+        select(&mut host, 102, false);
+        deliver(&host, &mut mac).unwrap();
+        assert!(mac.data().alerts[0].outstanding(103));
+        acknowledge(&mut mac, "mac");
+        select(&mut host, 103, true);
+        deliver(&mac, &mut host).unwrap();
+        deliver(&host, &mut mac).unwrap();
+        assert_eq!(mac.data().alerts, host.data().alerts);
+        let r = &host.data().alerts[0];
+        assert_eq!(r.acknowledged_at_ms, Some(103));
+        assert_eq!(r.auto_selected, Some(true));
+        assert!(r.active_at(104));
+        assert!(r.next_signal(4.640, 104, "sina", 104).is_none());
+        assert!(r.next_signal(4.640, 104 + DAY, "sina", 104 + DAY).is_some());
+    }
+
+    fn pin(d: &mut Desk, at: i64, batch: bool) {
+        let mut manual = level();
+        manual["id"] = serde_json::json!("mine");
+        let (op, params) = if batch {
+            ("price.add_many", serde_json::json!({"rules":[manual]}))
+        } else {
+            ("price.add", manual)
+        };
+        let req =
+            serde_json::from_value(serde_json::json!({"action":op,"actor":"user","params":params}))
+                .unwrap();
+        crate::agent::execute(d, req, at).unwrap();
+    }
+    #[test]
+    fn pinning_an_automatic_level_preserves_one_pending_event_and_does_not_send_it_again() {
+        for batch in [false, true] {
+            for drop_first in [false, true] {
+                let (_tmp, mut mac, mut host) = pair();
+                select(&mut host, 100, true);
+                hit(&mut host, 101);
+                if drop_first {
+                    select(&mut host, 102, false);
+                }
+                deliver(&host, &mut mac).unwrap();
+                pin(&mut mac, 103, batch);
+                deliver(&mac, &mut host).unwrap();
+                select(&mut host, 104, true);
+                deliver(&host, &mut mac).unwrap();
+                assert_eq!(mac.data().alerts, host.data().alerts);
+                let rules = &mac.data().alerts;
+                assert_eq!(rules.len(), 2);
+                let automated = &rules[0];
+                let mine = &rules[1];
+                assert_eq!(automated.auto_selected, Some(false));
+                assert!(!automated.active_at(105));
+                assert!(!automated.outstanding(105));
+                assert_eq!(mine.id, "mine");
+                assert_eq!(mine.auto_selected, None);
+                assert!(mine.active_at(105));
+                assert!(mine.outstanding(105));
+                assert_eq!(mine.triggered_at_ms, Some(101));
+                assert!(mine.next_signal(4.640, 105, "sina", 105).is_none());
+                assert!(mine
+                    .next_signal(4.640, 105 + DAY, "sina", 105 + DAY)
+                    .is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_concurrent_ack_of_the_original_alert_also_silences_a_new_manual_pin() {
+        let (_tmp, mut mac, mut host) = pair();
+        select(&mut host, 100, true);
+        hit(&mut host, 101);
+        deliver(&host, &mut mac).unwrap();
+        pin(&mut mac, 102, true);
+        acknowledge(&mut host, "ubuntu");
+        deliver(&mac, &mut host).unwrap();
+        deliver(&host, &mut mac).unwrap();
+        assert_eq!(mac.data().alerts, host.data().alerts);
+        assert_eq!(host.data().alerts[1].acknowledged_at_ms, Some(103));
+        assert!(!host.data().alerts.iter().any(|r| r.outstanding(104)));
+    }
+
+    #[test]
+    fn offline_pin_and_late_signal_converge_on_one_delivery() {
+        let (_tmp, mut mac, mut host) = pair();
+        select(&mut host, 100, true);
+        deliver(&host, &mut mac).unwrap();
+        pin(&mut mac, 101, false);
+        // Force the host's independent crossing to replay after the manual
+        // pin, even if its device ID sorts ahead of the Mac.
+        host.save(102, |w, stamp| Ok(w.tasks.create("offline", stamp)?))
+            .unwrap();
+        hit(&mut host, 103);
+        deliver(&mac, &mut host).unwrap();
+        deliver(&host, &mut mac).unwrap();
+        assert_eq!(mac.data().alerts, host.data().alerts);
+        let auto = &mac.data().alerts[0];
+        let manual = &mac.data().alerts[1];
+        assert!(!auto.active_at(104));
+        assert!(!auto.outstanding(104));
+        assert!(manual.active_at(104));
+        assert!(manual.outstanding(104));
+        assert!(manual.next_signal(4.630, 104, "sina", 104).is_none());
+    }
+
     #[test]
     fn a_fork_gap_or_a_corrupted_log_is_rejected_before_overwriting_any_local_state() {
         let (tmp, mut a, mut b) = pair();

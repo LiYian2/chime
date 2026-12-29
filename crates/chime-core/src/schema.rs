@@ -159,6 +159,10 @@ pub struct StockAlertRecord {
     pub notify_on_target: bool,
     #[serde(default = "default_true")]
     pub is_enabled: bool,
+    /// Only the host's research list can set this. None denotes manual rules.
+    /// A demoted rule keeps its identity, signal, and acknowledgment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_selected: Option<bool>,
     #[serde(default)]
     pub triggered_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,6 +368,17 @@ impl SyncTransport for LocalFileSyncTransport {
     }
 
     fn push(&self, envelope: &SyncEnvelope) -> io::Result<()> {
+        // v1 imports are manual-only. A legacy round trip must not claim
+        // ownership of an automatic target, or activate a retired one.
+        if envelope
+            .stock_alerts
+            .iter()
+            .any(|r| r.auto_selected.is_some())
+        {
+            let mut portable = envelope.clone();
+            portable.stock_alerts.retain(|r| r.auto_selected.is_none());
+            return crate::local::write_json(&self.path, &portable);
+        }
         crate::local::write_json(&self.path, envelope)
     }
 }

@@ -8,13 +8,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+mod reconcile;
+
 pub(super) const OPS: &[(&str, bool, &str)] = &[
+    ("price.sessions", false, "只读查询沪深北和香港的交易时段及下次开市，不启动同步。无参数"),
     ("price.quote", false, "联网查询至多 50 个沪深北六位或港股五位代码，传入 codes 数组。只读，不会触发提醒"),
     ("price.refresh", false, "请求运行中的桌面端刷新启用的价位报价，合并在途查询。无参数"),
-    ("price.list", false, "列出价位规则，可选 code、include_deleted"),
+    ("price.list", false, "列出价位规则。可选 code、include_dormant（含离榜记录）、include_deleted（含离榜及已删除记录）"),
     ("price.get", false, "读取一条价位规则，传入 id"),
     ("price.add", true, "新增价位，传入 code、direction、target_price，可选 id 和更新支持的字段"),
     ("price.add_many", true, "一次新增 1 至 24 个档位，rules 数组中每项为 price.add 的参数。任一冲突则全部取消"),
+    ("price.reconcile", true, "主机按最新研究主档更新 0 至 10 档自动盯盘。传入 rules，手动档位优先"),
     ("price.delete", true, "删除价位规则，传入 id，保留删除记录"),
     ("price.ack", true, "确认提醒，传入 id 和 expected_triggered_at_ms，取自当前 triggered_at_ms"),
     ("price.update", true, "传入 id，按需更新 code、market_symbol、direction、target_price、name、buffer_percent、planned_qty、thesis、tags、analysis_source、expires_at_ms、repeat_policy、notify_on_target、is_enabled"),
@@ -32,6 +36,8 @@ struct Filter {
     code: Option<String>,
     #[serde(default)]
     include_deleted: bool,
+    #[serde(default)]
+    include_dormant: bool,
 }
 
 #[derive(Deserialize)]
@@ -69,11 +75,17 @@ pub(super) fn read(action: &str, params: Value, w: &Workspace) -> Result<Value, 
             let Filter {
                 code,
                 include_deleted,
+                include_dormant,
             } = parse(params)?;
+            let now = crate::calendar::now_ms();
             Ok(json!(w
                 .alerts
                 .iter()
                 .filter(|r| (include_deleted || !r.deleted)
+                    && (include_deleted
+                        || include_dormant
+                        || r.auto_selected != Some(false)
+                        || r.outstanding(now))
                     && code.as_ref().is_none_or(|c| r.code == *c))
                 .collect::<Vec<_>>()))
         }
@@ -168,6 +180,9 @@ pub(crate) fn write(
     if !params.is_object() {
         return Err("请输入价位参数对象".into());
     }
+    if action == "price.reconcile" {
+        return reconcile::apply(params, w, at);
+    }
     if action == "price.add_many" {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -187,11 +202,11 @@ pub(crate) fn write(
             {
                 return Err("价位规则 ID 无效或已被使用".into());
             }
-            if w.alerts
-                .iter()
-                .chain(&additions)
-                .any(|r| !r.deleted && chime_core::price_delta::same_target(r, &rule))
-            {
+            if w.alerts.iter().chain(&additions).any(|r| {
+                !r.deleted
+                    && r.auto_selected.is_none()
+                    && chime_core::price_delta::same_target(r, &rule)
+            }) {
                 return Err("已有同证券、方向和目标价的档位，请核对后重选".into());
             }
             additions.push(rule);
@@ -220,6 +235,9 @@ pub(crate) fn write(
                 .and_then(Value::as_str)
                 .ok_or("请传入价位规则 id")?;
             let previous = find(w, id)?;
+            if previous.auto_selected.is_some() {
+                return Err("自动盯盘由研究主档维护，请另加手动档位或删除自动档".into());
+            }
             (Some(previous), definition(params, Some(previous), at)?)
         }
         "price.delete" => {
@@ -227,6 +245,9 @@ pub(crate) fn write(
             let previous = find(w, &id)?;
             let mut rule = previous.clone();
             rule.deleted = true;
+            if rule.auto_selected.is_some() {
+                rule.auto_selected = Some(false);
+            }
             rule.updated_at_ms = at.at_ms;
             rule.updated_by.clone_from(&at.device_id);
             (Some(previous), rule)
@@ -234,9 +255,8 @@ pub(crate) fn write(
         "price.ack" => {
             let event: Acknowledge = parse(params)?;
             let previous = find(w, &event.id)?;
-            if !previous.active_at(at.at_ms)
+            if !previous.outstanding(at.at_ms)
                 || previous.triggered_at_ms != Some(event.expected_triggered_at_ms)
-                || previous.acknowledged_at_ms.is_some()
             {
                 return Err("没有匹配的待确认提醒，请重新读取价位规则".into());
             }

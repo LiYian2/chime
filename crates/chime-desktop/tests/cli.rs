@@ -60,6 +60,250 @@ fn price_input_preserves_the_market_and_never_reuses_a_deleted_hk_id() {
     assert_eq!(call(add)["ok"], false);
 }
 
+const AUTO_HK: &str = "auto-00f46db6-02cf-59ac-b3fd-9ee82dd67298";
+
+fn automatic_hk() -> Value {
+    json!({
+        "id":AUTO_HK,"code":"00386","market_symbol":"hk00386",
+        "analysis_source":"research:172f9cc6-7770-465a-bff2-4337793b51d1",
+        "direction":"buy_below","target_price":4.645,
+        "buffer_percent":0,"expires_at_ms":null
+    })
+}
+
+fn ranking(version: &Value, rules: Value) -> Value {
+    json!({"action":"price.reconcile","actor":"research-top10",
+        "if_version":version,"deadline_ms":chrono::Utc::now().timestamp_millis()+60_000,
+        "params":{"rules":rules}})
+}
+
+#[test]
+fn automatic_watch_requires_the_host_actor_current_version_and_a_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let call = |request| run(root.path(), request);
+    let start = call(json!({"action":"price.list"}));
+    let request = ranking(&start["version"], json!([automatic_hk()]));
+    for (key, value) in [
+        ("actor", json!("reader")),
+        ("if_version", Value::Null),
+        ("deadline_ms", Value::Null),
+        ("request_id", json!("persistent-no-op")),
+    ] {
+        let mut invalid = request.clone();
+        invalid[key] = value;
+        assert_eq!(call(invalid)["error"]["code"], "invalid_request", "{key}");
+    }
+    let mut late = request.clone();
+    late["deadline_ms"] = json!(1);
+    assert_eq!(call(late)["error"]["code"], "deadline_elapsed");
+    let user = call(
+        json!({"action":"price.add","actor":"manual","params":{"id":"old","code":"510300","target_price":3.9,"direction":"buy_below"}}),
+    );
+    assert_eq!(call(request)["error"]["code"], "version_conflict");
+    assert_eq!(
+        call(json!({"action":"price.list"}))["version"],
+        user["version"]
+    );
+}
+
+#[test]
+fn automatic_watch_validates_whole_selection_before_applying_it() {
+    let root = tempfile::tempdir().unwrap();
+    let call = |request| run(root.path(), request);
+    let start = call(json!({"action":"price.list"}));
+    let bad = |rules: Value| {
+        let result = call(ranking(&start["version"], rules.clone()));
+        assert_eq!(result["ok"], false, "{rules}");
+    };
+    let base = automatic_hk();
+    bad(json!([base, base]));
+    let mut unique = Vec::new();
+    for i in 1..=11 {
+        let mut r = base.clone();
+        r["id"] = json!(format!("auto-a1b2c3d4-1111-4111-8111-{i:012}"));
+        r["code"] = json!(format!("{i:05}"));
+        r["market_symbol"] = json!(format!("hk{i:05}"));
+        unique.push(r);
+    }
+    bad(json!(unique));
+    for change in [
+        json!({"id":"manual"}),
+        json!({"id":"auto-00112233445566778899aabbccddeeff"}),
+        json!({"analysis_source":"someone"}),
+        json!({"thesis":"secret"}),
+        json!({"auto_selected":true}),
+        json!({"last_price":5}),
+        json!({"buffer_percent":1}),
+        json!({"expires_at_ms":1}),
+        json!({"target_price":4.6451}),
+        json!({"direction":"invalid"}),
+        json!({"market_symbol":"hk00001"}),
+        json!({"code":"000000","market_symbol":"sz000000","target_price":2.0}),
+        json!({"code":"500001","market_symbol":"sh500001","target_price":-1}),
+    ] {
+        let mut row = base.clone();
+        row.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        bad(json!([unique[0], row]));
+    }
+    for key in base.as_object().unwrap().keys() {
+        let mut row = base.clone();
+        row.as_object_mut().unwrap().remove(key);
+        bad(json!([row]));
+    }
+    let mut duplicate = base.clone();
+    duplicate["id"] = unique[0]["id"].clone();
+    bad(json!([base, duplicate]));
+    assert_eq!(call(json!({"action":"price.list"})), start);
+    unique.pop();
+    let accepted = call(ranking(&start["version"], json!(unique)));
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    assert_eq!(accepted["result"]["ids"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn automatic_watch_can_leave_an_empty_list_and_return_once_with_the_same_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let call = |request| run(root.path(), request);
+    let start = call(json!({"action":"price.list"}));
+    let add = call(ranking(&start["version"], json!([automatic_hk()])));
+    let get = || call(json!({"action":"price.get","params":{"id":AUTO_HK}}))["result"].clone();
+    let original = get();
+    let empty = call(ranking(&add["version"], json!([])));
+    assert_eq!(empty["result"], json!({"ids":[],"skipped":[]}));
+    assert_eq!(empty["changed"], true, "{empty}");
+    let dropped = get();
+    assert_eq!(dropped["auto_selected"], false);
+    assert_eq!(dropped["deleted"], false);
+    assert_eq!(call(json!({"action":"price.list"}))["result"], json!([]));
+    assert_eq!(
+        call(json!({"action":"price.list","params":{"include_dormant":true}}))["result"],
+        json!([dropped])
+    );
+    assert_eq!(
+        call(ranking(&empty["version"], json!([])))["changed"],
+        false
+    );
+    let mut revised = automatic_hk();
+    revised["analysis_source"] = json!("research:dbf41393-e378-433f-85da-4ce997539dfd");
+    revised["expires_at_ms"] = json!(4102444800000i64);
+    revised["name"] = json!("新名称");
+    let returned = call(ranking(&empty["version"], json!([revised])));
+    assert_eq!(returned["result"], add["result"]);
+    let active = get();
+    assert_eq!(active["auto_selected"], true);
+    assert_eq!(active["target_version"], original["target_version"]);
+    assert_eq!(active["analysis_source"], revised["analysis_source"]);
+    assert_eq!(active["expires_at_ms"], revised["expires_at_ms"]);
+    assert_eq!(active["name"], "新名称");
+    let audit = call(json!({"action":"audit.list"}));
+    assert_eq!(audit["result"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        audit["result"][1]["changes"][0]["after"]["auto_selected"],
+        false
+    );
+    assert_eq!(
+        call(ranking(&returned["version"], json!([revised])))["changed"],
+        false
+    );
+}
+
+#[test]
+fn automatic_watch_preserves_manual_rules_including_paused_levels_and_similar_labels() {
+    let root = tempfile::tempdir().unwrap();
+    let call = |request| run(root.path(), request);
+    let mut manual = automatic_hk();
+    manual["id"] = json!("human");
+    manual["is_enabled"] = json!(false);
+    manual["tags"] = json!(["auto", "top10"]);
+    manual["thesis"] = json!("请保留");
+    let saved = call(json!({"action":"price.add","params":manual,"actor":"research-top10"}));
+    assert_eq!(saved["ok"], true);
+    let original = call(json!({"action":"price.get","params":{"id":"human"}}))["result"].clone();
+    assert!(original.get("auto_selected").is_none());
+    let mut mainland = automatic_hk();
+    mainland["id"] = json!("auto-9adfe001-b8f8-5823-95a0-9a041439870a");
+    mainland["code"] = json!("510300");
+    mainland["market_symbol"] = json!("sh510300");
+    let add = call(ranking(
+        &saved["version"],
+        json!([automatic_hk(), mainland]),
+    ));
+    assert_eq!(
+        add["result"],
+        json!({"ids":[mainland["id"]],"skipped":[AUTO_HK]})
+    );
+    let now = call(json!({"action":"price.list"}));
+    assert_eq!(now["result"].as_array().unwrap().len(), 2);
+    assert_eq!(now["result"][0], original);
+    let mut sell = automatic_hk();
+    sell["direction"] = json!("sell_above");
+    let changed = call(ranking(&add["version"], json!([sell])));
+    assert_eq!(changed["result"], json!({"ids":[AUTO_HK],"skipped":[]}));
+    assert_eq!(
+        call(json!({"action":"price.get","params":{"id":"human"}}))["result"],
+        original
+    );
+}
+
+#[test]
+fn automatic_watch_can_be_removed_permanently_but_not_forged_or_retargeted() {
+    let root = tempfile::tempdir().unwrap();
+    let call = |request| run(root.path(), request);
+    let start = call(json!({"action":"price.list"}));
+    for action in ["price.add", "price.add_many"] {
+        let mut fake = automatic_hk();
+        fake["auto_selected"] = json!(true);
+        let params = if action == "price.add" {
+            fake
+        } else {
+            json!({"rules":[fake]})
+        };
+        assert_eq!(
+            call(json!({"action":action,"actor":"manual","params":params}))["ok"],
+            false
+        );
+    }
+    let add = call(ranking(&start["version"], json!([automatic_hk()])));
+    assert_eq!(add["ok"], true);
+    let update = call(
+        json!({"action":"price.update","actor":"person","params":{"id":AUTO_HK,"target_price":5}}),
+    );
+    assert_eq!(update["ok"], false, "{update}");
+    let remove = call(json!({"action":"price.delete","actor":"person","params":{"id":AUTO_HK}}));
+    assert_eq!(remove["changed"], true);
+    let retry = call(ranking(&remove["version"], json!([automatic_hk()])));
+    assert_eq!(retry["result"], json!({"ids":[],"skipped":[AUTO_HK]}));
+    assert_eq!(retry["changed"], false);
+    let tomb = call(json!({"action":"price.list","params":{"include_deleted":true}}));
+    assert_eq!(tomb["result"][0]["deleted"], true);
+    assert_eq!(tomb["result"][0]["auto_selected"], false);
+}
+
+#[test]
+fn automatic_watch_enters_once_and_no_change_never_appends_an_audit() {
+    let root = tempfile::tempdir().unwrap();
+    let call = |request| run(root.path(), request);
+    let start = call(json!({"action":"price.list"}));
+    let add = call(ranking(&start["version"], json!([automatic_hk()])));
+    assert_eq!(add["ok"], true, "{add}");
+    assert_eq!(add["result"], json!({"ids":[AUTO_HK],"skipped":[]}));
+    assert_eq!(add["changed"], true);
+    let item = call(json!({"action":"price.get","params":{"id":AUTO_HK}}));
+    assert_eq!(item["result"]["auto_selected"], true);
+    assert_eq!(item["result"]["target_price"], 4.645);
+    assert_eq!(item["result"]["repeat_policy"], "daily_once");
+    let same = call(ranking(&add["version"], json!([automatic_hk()])));
+    assert_eq!(same["result"], add["result"]);
+    assert_eq!(same["changed"], false);
+    assert_eq!(same["version"], add["version"]);
+    let audit = call(json!({"action":"audit.list"}));
+    assert_eq!(audit["result"].as_array().unwrap().len(), 1);
+    assert_eq!(audit["result"][0]["actor"], "research-top10");
+    assert_eq!(audit["result"][0]["action"], "price.reconcile");
+}
+
 #[test]
 fn a_reviewed_batch_of_levels_is_one_audited_addition_and_retries_are_read_only() {
     let root = tempfile::tempdir().unwrap();

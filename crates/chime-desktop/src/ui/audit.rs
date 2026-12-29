@@ -72,6 +72,9 @@ impl History {
                             "另一台设备"
                         };
                         let who = match r.audit.source.as_str() {
+                            "cli" if r.audit.actor == "research-top10" => {
+                                "研究库 · 自动前十".to_owned()
+                            }
                             "cli" => format!("CLI · {}", r.audit.actor),
                             "market" => "行情提醒".into(),
                             "timer" => "计时器".into(),
@@ -195,6 +198,7 @@ fn detail(ui: &mut Ui<'_>, r: &Record<'_>) {
                     "todo_title" => "待办",
                     "step_title" => "步骤",
                     "is_enabled" => "启用",
+                    "auto_selected" => "研究库自动入选",
                     "buffer_percent" => "接近范围（%）",
                     _ => name.as_str(),
                 };

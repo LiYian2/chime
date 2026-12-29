@@ -92,6 +92,7 @@ fn same_details(left: &Rule, right: &Rule) -> bool {
         && left.repeat_policy == right.repeat_policy
         && left.notify_on_target == right.notify_on_target
         && left.is_enabled == right.is_enabled
+        && left.auto_selected == right.auto_selected
         && left.tags == right.tags
         && left.deleted == right.deleted
 }
@@ -147,6 +148,14 @@ impl Change {
 
 fn merge(current: &mut Rule, change: &Change) {
     let next = &change.rule;
+    // Offline devices can independently allocate the same ID. A managed
+    // snapshot, edit, or tombstone may never take over a manual rule.
+    if current.auto_selected.is_some() != next.auto_selected.is_some() {
+        if next.auto_selected.is_none() && change.kind == Kind::Snapshot {
+            *current = next.clone();
+        }
+        return;
+    }
     // Rule IDs are never recycled. A fresh rule needs a new ID.
     if current.deleted {
         return;
@@ -247,8 +256,16 @@ fn merge(current: &mut Rule, change: &Change) {
 /// Only the rule definition uses its writer stamp. Event acknowledgments and
 /// observations have their own timestamps.
 pub fn merge_import(local: &[Rule], incoming: &[Rule]) -> Result<Vec<Rule>, String> {
-    let mut book = local.to_vec();
     let existing: HashMap<_, _> = local.iter().map(|r| (&r.id, r)).collect();
+    if incoming.iter().any(|r| {
+        r.auto_selected.is_some()
+            || existing
+                .get(&r.id)
+                .is_some_and(|old| old.auto_selected.is_some())
+    }) {
+        return Err("旧版文件不能创建或修改自动盯盘".into());
+    }
+    let mut book = local.to_vec();
     let changes = incoming
         .iter()
         .cloned()
@@ -269,6 +286,68 @@ pub fn merge_import(local: &[Rule], incoming: &[Rule]) -> Result<Vec<Rule>, Stri
         .collect();
     PriceDelta { changes }.apply(&mut book)?;
     Ok(book)
+}
+
+// A manual rule, even a paused one, owns the target. Resolve this during
+// replay as well: either peer may have added the manual rule while offline.
+fn prefer_manual(book: &mut [Rule], first_new: usize, changes: &[Change]) {
+    let manual: Vec<_> = book
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| (!r.deleted && r.auto_selected.is_none()).then_some(i))
+        .collect();
+    if manual.is_empty() {
+        return;
+    }
+    for i in 0..book.len() {
+        let auto = &book[i];
+        if auto.deleted || auto.auto_selected.is_none() {
+            continue;
+        }
+        let Some(j) = manual
+            .iter()
+            .copied()
+            .find(|&j| same_target(auto, &book[j]))
+        else {
+            continue;
+        };
+        let [auto, pinned] = book
+            .get_disjoint_mut([i, j])
+            .expect("manual and automatic are distinct");
+        // The pin and the delivery may have raced offline. Transfer the
+        // receipt at handoff, or if that actual delivery replays later.
+        // A rank update alone can never alter an existing manual rule.
+        let pin = j >= first_new && auto.is_enabled;
+        let late_delivery = !auto.is_enabled
+            && changes.iter().any(|change| {
+                change.kind == Kind::Observation
+                    && change.rule.id == auto.id
+                    && change.rule.signal.is_some()
+                    && change.rule.triggered_at_ms == auto.triggered_at_ms
+            });
+        if (pin || late_delivery)
+            && pinned.triggered_at_ms.is_none()
+            && auto.triggered_at_ms.is_some()
+        {
+            pinned.triggered_at_ms = auto.triggered_at_ms;
+            pinned.acknowledged_at_ms = auto.acknowledged_at_ms;
+            pinned.signal.clone_from(&auto.signal);
+            pinned.last_price = auto.last_price;
+            pinned.last_quote_at_ms = auto.last_quote_at_ms;
+        }
+        // A receipt on either peer can race the handoff. Only the exact
+        // transferred event shares its acknowledgment across the two IDs.
+        if auto.signal.is_some()
+            && auto.signal == pinned.signal
+            && auto.triggered_at_ms == pinned.triggered_at_ms
+        {
+            let ack = auto.acknowledged_at_ms.max(pinned.acknowledged_at_ms);
+            auto.acknowledged_at_ms = ack;
+            pinned.acknowledged_at_ms = ack;
+        }
+        auto.auto_selected = Some(false);
+        auto.is_enabled = false;
+    }
 }
 
 impl PriceDelta {
@@ -295,6 +374,7 @@ impl PriceDelta {
     pub fn apply(&self, book: &mut Vec<Rule>) -> Result<(), String> {
         validate(book.iter())?;
         validate(self.changes.iter().map(|c| &c.rule))?;
+        let first_new = book.len();
         let positions: HashMap<_, _> = book
             .iter()
             .enumerate()
@@ -308,6 +388,7 @@ impl PriceDelta {
                 book.push(next.clone());
             }
         }
+        prefer_manual(book, first_new, &self.changes);
         Ok(())
     }
 }

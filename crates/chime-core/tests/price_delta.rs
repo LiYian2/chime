@@ -82,6 +82,75 @@ fn concurrently(
 }
 
 #[test]
+fn legacy_exchange_does_not_publish_managed_levels_or_poison_the_next_import() {
+    use chime_core::{LocalFileSyncTransport, SyncEnvelope, SyncTransport};
+    let dir = tempfile::tempdir().unwrap();
+    let file = LocalFileSyncTransport::new(dir.path().join("rules.json"));
+    let mut packet = SyncEnvelope::new("host", 100);
+    let mut auto = rule("auto-a", 3.95);
+    auto.auto_selected = Some(true);
+    let manual = rule("user", 3.98);
+    packet.stock_alerts = vec![auto, manual.clone()];
+    file.push(&packet).unwrap();
+    let recovered = file.pull().unwrap().unwrap();
+    assert_eq!(recovered.stock_alerts, [manual]);
+    let restored =
+        chime_core::price_delta::merge_import(&packet.stock_alerts, &recovered.stock_alerts)
+            .unwrap();
+    assert_eq!(restored, packet.stock_alerts);
+}
+
+#[test]
+fn legacy_import_cannot_claim_or_rewrite_an_automatic_rule() {
+    use chime_core::price_delta::merge_import;
+    let mut auto = rule("auto-dce05453-b692-51e7-9577-86b87f3789e1", 3.95);
+    auto.auto_selected = Some(true);
+    assert!(merge_import(&[], std::slice::from_ref(&auto)).is_err());
+    let mut spoof = auto.clone();
+    spoof.auto_selected = None;
+    spoof.deleted = true;
+    assert!(merge_import(std::slice::from_ref(&auto), &[spoof]).is_err());
+    let other = rule("manual", 4.20);
+    let merged = merge_import(std::slice::from_ref(&auto), std::slice::from_ref(&other)).unwrap();
+    assert_eq!(merged, [auto, other]);
+}
+
+#[test]
+fn an_old_manual_id_that_looks_automatic_stays_manual_in_either_replay_order() {
+    let mut old = rule("auto-a1b2c3d4-1111-4111-8111-000000000042", 3.91);
+    old.thesis = "user choice".into();
+    let mut auto = rule(&old.id, 3.95);
+    auto.updated_at_ms = 200;
+    auto.auto_selected = Some(true);
+    let manual = PriceDelta::between(&[], std::slice::from_ref(&old)).unwrap();
+    let managed = PriceDelta::between(&[], std::slice::from_ref(&auto)).unwrap();
+    let mut later = auto.clone();
+    later.deleted = true;
+    let deletion = PriceDelta::between(&[auto], &[later]).unwrap();
+    for (left, right) in [(&manual, &managed), (&managed, &manual)] {
+        let mut merged = vec![];
+        left.apply(&mut merged).unwrap();
+        right.apply(&mut merged).unwrap();
+        deletion.apply(&mut merged).unwrap();
+        assert_eq!(merged, std::slice::from_ref(&old));
+    }
+}
+
+#[test]
+fn automatic_membership_is_an_edit_even_when_both_stamps_share_a_millisecond() {
+    let mut initial = rule("a", 3.95);
+    initial.auto_selected = Some(true);
+    let mut removed = initial.clone();
+    removed.auto_selected = Some(false);
+    let mut ack = initial.clone();
+    ack.acknowledged_at_ms = Some(110);
+    for merged in concurrently(&initial, &removed, &ack) {
+        assert_eq!(merged.auto_selected, Some(false));
+        assert_eq!(merged.acknowledged_at_ms, Some(110));
+    }
+}
+
+#[test]
 fn new_quotes_and_thesis_edits_preserve_confirmation_in_either_replay_order() {
     let initial = rule("one", 3.95);
     let mut acknowledged = initial.clone();

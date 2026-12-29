@@ -148,8 +148,22 @@ impl Request {
         if !*write && (self.request_id.is_some() || self.if_version.is_some()) {
             return Err(Error::invalid("仅写操作支持 request_id 和 if_version"));
         }
-        if self.deadline_ms.is_some() && self.action != "price.add_many" {
-            return Err(Error::invalid("仅批量新增价位支持 deadline_ms"));
+        // This is a versioned replacement, not a retriable series of edits.
+        // Never journal repeated scans of an unchanged list as retry records.
+        if self.action == "price.reconcile"
+            && (self.actor.as_deref() != Some("research-top10")
+                || self.if_version.is_none()
+                || self.deadline_ms.is_none()
+                || self.request_id.is_some())
+        {
+            return Err(Error::invalid(
+                "自动盯盘需要 research-top10 操作者、当前版本和截止时间，不接受请求编号",
+            ));
+        }
+        if self.deadline_ms.is_some()
+            && !matches!(self.action.as_str(), "price.add_many" | "price.reconcile")
+        {
+            return Err(Error::invalid("仅批量新增与自动对账支持 deadline_ms"));
         }
         Ok(*write)
     }

@@ -8,12 +8,17 @@ fn shanghai_day(t: i64) -> i64 {
 }
 
 impl StockAlertRecord {
-    pub fn active_at(&self, now: i64) -> bool {
+    fn enabled_at(&self, now: i64) -> bool {
         !self.deleted && self.is_enabled && self.expires_at_ms.is_none_or(|t| now < t)
     }
 
+    pub fn active_at(&self, now: i64) -> bool {
+        self.auto_selected != Some(false) && self.enabled_at(now)
+    }
+
     pub fn outstanding(&self, now: i64) -> bool {
-        self.active_at(now) && self.triggered_at_ms.is_some() && self.acknowledged_at_ms.is_none()
+        // Falling out of the list stops new signals, but never acknowledges one.
+        self.enabled_at(now) && self.triggered_at_ms.is_some() && self.acknowledged_at_ms.is_none()
     }
 
     pub fn stage_for(&self, price: f64) -> Option<PriceStage> {
