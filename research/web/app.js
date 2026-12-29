@@ -33,6 +33,8 @@ let quoteTimer;
 let expiryTimer;
 let fetching = false;
 let ranking = null;
+let board = null;
+let boardDialog = null;
 const choices = new Map();
 const checks = new Map();
 const maxChoices = 24;
@@ -40,7 +42,7 @@ let review = null;
 let inspection = 0;
 let inspectionTimer;
 const authorizeHint = "在 Mac 上运行“授权盯盘.command”，按本机的设备名称与编号授权后，回到本页点“立即同步”。";
-const monitorHint = "请保持 Ubuntu 上的 Chime 运行，以持续盯盘并同步到其他电脑。";
+const monitorHint = "Ubuntu 上的 Chime 后台服务或桌面端会持续盯盘并同步到其他电脑。";
 const watchMode = () => state?.online && ["add", "trial"].includes(state.watch_mode) ? state.watch_mode : "read";
 const scopes = {read: "只读 · 可选档比较", add: "正式盯盘 · 仅新增", trial: "隔离试用 · 不写入正式盯盘"};
 
@@ -95,7 +97,7 @@ function difference(price, level) {
   let label = (delta > 0n ? "+" : delta < 0n ? "−" : "") +
     percent / 100n + "." + String(percent % 100n).padStart(2, "0") + "%";
   if (delta && !percent) label = delta > 0n ? "<+0.01%" : ">−0.01%";
-  return {delta, amount, label, relative: Number(amount) / Number(target)};
+  return {delta, amount, label, target};
 }
 
 function gapLabel(price, level) {
@@ -183,6 +185,7 @@ function updateSummary(band, rev) {
 }
 
 function refreshPrices(changed) {
+  updateBoardRows();
   for (const row of $("items").querySelectorAll(".row")) {
     if (changed && !changed.has(row.dataset.key)) continue;
     paintRow(row, groups.get(row.dataset.key)[0]);
@@ -198,6 +201,7 @@ function refreshPrices(changed) {
 
 function visibleSymbols() {
   const visible = new Set(selected ? [selected] : []);
+  for (const row of boardDialog?.querySelectorAll(".top-row") || []) visible.add(row.dataset.key);
   const area = $("items").getBoundingClientRect();
   if (area.height) {
     for (const row of $("items").querySelectorAll(".row")) {
@@ -209,10 +213,99 @@ function visibleSymbols() {
   return [...visible].filter(id => supported(groups.get(id)[0]));
 }
 
-function nearest(id) {
+const boardStates = {
+  all_negative: "前十全负 · 仅提醒", closed: "休市 · 等待开市", degraded: "有效报价不足 · 暂不换榜",
+  paused: "盯盘已暂停", error: "核对失败 · 等待重试", unavailable: "暂时不可用", changed: "请同步研究库",
+};
+
+function setBoard(data) {
+  const button = $("top-board");
+  board = data;
+  button.hidden = !board;
+  if (!board) {
+    button.replaceChildren();
+    boardDialog?.close();
+    return;
+  }
+  const ready = ["ranked", "all_negative"].includes(board.state);
+  if (ready && (board.head !== state.revisions.length || !board.symbols?.every(id => groups.has(id)))) {
+    board = {state: "changed"};
+  }
+  const status = board.state === "ranked" ? "自动盯盘 " + board.selected + " 只" :
+    boardStates[board.state] || boardStates.unavailable;
+  const label = board.symbols ? "自动前十" : "自动榜";
+  button.disabled = !board.symbols?.length;
+  button.classList.toggle("negative", board.state === "all_negative");
+  button.replaceChildren(el("strong", "", label), el("span", "", status + (button.disabled ? "" : "  ›")));
+  button.title = board.checked_at_ms ? timestamp(board.checked_at_ms) + " 北京时间" : status;
+}
+
+function updateBoardRows() {
+  for (const row of boardDialog?.querySelectorAll(".top-row") || []) {
+    const rev = groups.get(row.dataset.key)?.[0];
+    if (!rev) continue;
+    const q = quoteFor(rev);
+    row.querySelector(".board-price").textContent = q?.price || "—";
+    row.querySelector(".board-state").textContent = q ? quoteStates[q.state] : "核对中";
+    row.querySelector(".board-gap").textContent = gapLabel(q?.price, mainLevel(rev));
+    row.title = quoteInfo(q);
+  }
+}
+
+$("top-board").addEventListener("click", () => {
+  if (!state?.online || !board?.symbols?.length || boardDialog) return;
+  const close = action("返回列表", "text", () => dialog.close());
+  const list = el("div", "review-list");
+  const message = board.state === "all_negative" ?
+    "核对时前十均低于目标价，本轮仅提醒查看，自动档已退出。手动档照常盯盘。" :
+    "已选入 " + board.selected + " 个自动档。已手动关注或排除的同价档不会重复加入。";
+  const title = el("h2", "", "自动前十");
+  title.id = "board-title";
+  const dialog = el("dialog", "review board", title, el("p", "review-note small", message),
+    el("p", "small muted", timestamp(board.checked_at_ms) + " 北京时间 · " +
+       board.fresh + " 只可比 · 负值优先，按主档价差从低到高。下方报价实时更新，顺序按本轮核对结果。"),
+    list, el("div", "review-actions", close));
+  dialog.setAttribute("aria-labelledby", title.id);
+  for (const [index, id] of board.symbols.entries()) {
+    const rev = groups.get(id)[0];
+    const row = action("", "top-row", () => {
+      dialog.close();
+      $("search").value = "";
+      setMarket("all");
+      select(id);
+      currentRow()?.scrollIntoView({block: "nearest"});
+    });
+    row.dataset.key = id;
+    row.append(el("span", "rank-number", index + 1), el("span", "top-symbol",
+      el("strong", "", rev.name), el("small", "muted", markets[rev.market] + " " + rev.code)),
+      el("span", "top-value", el("strong", "board-price"), el("small", "muted board-state")),
+      el("span", "board-gap"));
+    list.append(row);
+  }
+  boardDialog = dialog;
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    boardDialog = null;
+  }, {once:true});
+  document.body.append(dialog);
+  updateBoardRows();
+  dialog.showModal();
+  scheduleQuotes();
+});
+
+function gapForSort(id) {
   const q = quotes.get(id);
-  if (!q || q.state === "stale") return Infinity;
-  return difference(q.price, mainLevel(groups.get(id)[0]))?.relative ?? Infinity;
+  if (!q || q.state === "stale") return null;
+  return difference(q.price, mainLevel(groups.get(id)[0]));
+}
+
+function compareGap(a, b, signed) {
+  if (!a || !b) return Number(!a) - Number(!b);
+  // Preserve the exact ratios used on the host. Display rounding must
+  // never put a smaller negative gap after a positive one.
+  const field = signed ? "delta" : "amount";
+  const diff = a[field] * b.target - b[field] * a.target;
+  return diff < 0n ? -1 : diff > 0n ? 1 : 0;
 }
 
 // Ranking is an explicit, bounded pass over the current filter. Freeze the
@@ -221,7 +314,7 @@ function startRanking() {
   ranking = null;
   if (!state?.online) {
     $("market-note").textContent = "离线 · 仅可查阅研究快照";
-  } else if ($("sort").value !== "nearest" || !$("items").querySelector(".row")) {
+  } else if (!["nearest", "signed"].includes($("sort").value) || !$("items").querySelector(".row")) {
     $("market-note").textContent = "可见报价自动更新 · 价差按最新价相对目标价计算";
   } else {
     const ids = Array.from($("items").querySelectorAll(".row"), row => row.dataset.key);
@@ -240,14 +333,16 @@ function rankProgress() {
   }
   ranking = null;
   const active = items.contains(document.activeElement) ? document.activeElement : null;
-  const rows = [...items.children].map(row => ({row, distance: nearest(row.dataset.key)}));
-  const count = rows.filter(entry => Number.isFinite(entry.distance)).length;
-  rows.sort((a, b) => a.distance - b.distance ||
+  const signed = $("sort").value === "signed";
+  const rows = [...items.children].map(row => ({row, distance: gapForSort(row.dataset.key)}));
+  const count = rows.filter(entry => entry.distance).length;
+  rows.sort((a, b) => compareGap(a.distance, b.distance, signed) ||
     a.row.dataset.key.localeCompare(b.row.dataset.key, "en"));
   items.replaceChildren(...rows.map(entry => entry.row));
   active?.focus({preventScroll: true});
   $("market-note").textContent = "可比较 " + count + " / " + rows.length +
-    " 只 · 无主档、过期或缺价排在末尾 · 同步后重排";
+    " 只 · " + (signed ? "主档价差率从低到高，含休市和延迟报价" : "按绝对价差率，过期或缺价排在末尾") +
+    " · 同步后重排";
 }
 
 // The validity window comes from the host's clock. Charge the entire
@@ -313,11 +408,13 @@ async function loadQuotes() {
   try {
     const feed = await client.quotes(symbols);
     if (token !== quoteEpoch) return;
+    setBoard(feed.top || null);
     for (const symbol of symbols) {
       quotes.set(symbol, unpackQuote(feed.quotes[symbol], feed, start, monotonic));
     }
   } catch {
     if (token !== quoteEpoch) return;
+    if (board) setBoard({state:"unavailable"});
     for (const symbol of symbols) quotes.set(symbol, {state: "failed", next: Date.now() + 15000});
   } finally {
     if (token === quoteEpoch) {
@@ -334,6 +431,7 @@ async function loadQuotes() {
 }
 
 function resetQuotes() {
+  setBoard(null);
   quoteEpoch++;
   clearTimeout(quoteTimer);
   clearTimeout(expiryTimer);
@@ -467,7 +565,7 @@ function updateTray() {
     const full = !chosen && choices.size >= maxChoices;
     button.disabled = full;
     button.setAttribute("aria-pressed", String(chosen));
-    button.textContent = full ? "已选满" : chosen ? "✓ 已选" : "选择";
+    button.textContent = full ? "已选满" : chosen ? "✓ 已选" : button.dataset.label;
   });
 }
 
@@ -508,15 +606,19 @@ function paintChoices(rev, container) {
       slot.append(el("span", "small muted", reason));
       return;
     }
-    const button = action("选择", "pick", () => {
+    const pin = result?.automatic && mode !== "read";
+    const button = action(pin ? "固定" : "选择", "pick", () => {
       if (!choices.delete(id) && choices.size < maxChoices && !revisionIssue(rev)) {
         choices.set(id, {rev, level});
       }
       updateTray();
     });
     button.setAttribute("aria-label", "选择 " + level.label + " " +
-      (level.direction === "buy_below" ? "不高于 " : "不低于 ") + level.price + " " + rev.currency);
+      (level.direction === "buy_below" ? "不高于 " : "不低于 ") + level.price + " " + rev.currency +
+      (pin ? " 固定为手动档" : ""));
+    if (pin) button.title = "当前已在自动榜，确认后保留为手动档";
     button.dataset.choice = id;
+    button.dataset.label = pin ? "固定" : "选择";
     button.setAttribute("aria-pressed", String(choices.has(id)));
     slot.append(button);
   });
@@ -578,7 +680,7 @@ function inspectLevels() {
       for (const entry of resultsFor(reply, items, mode)) {
         const id = entry.revision + ":" + entry.key;
         const old = checks.get(id);
-        if (old?.status !== entry.status || old?.reason !== entry.reason) changed = true;
+        if (old?.status !== entry.status || old?.reason !== entry.reason || old?.automatic !== entry.automatic) changed = true;
         checks.set(id, entry);
       }
       if (changed || $("detail").querySelector(".pick-hint button")) refreshChoices();
@@ -631,6 +733,8 @@ function selectedReview() {
         (rev.valid_until ? " · 有效至 " + rev.valid_until : " · 未设到期日")));
       if (rows[i] && rows[i].status !== "ready") {
         row.append(el("p", "review-result small " + (done ? "" : "warn"), rows[i].reason));
+      } else if (rows[i]?.automatic) {
+        row.append(el("p", "review-result small", "当前在自动榜，确认后将保留为手动档。"));
       }
       list.append(row);
     });
@@ -657,7 +761,8 @@ function selectedReview() {
         notice.textContent = "清单中有不可加入的档位。请移除后再核对，已有规则保持不变。";
         return;
       }
-      notice.textContent = (trial ? "隔离试用，仅新增到试用工作区。" : "仅新增正式盯盘，已有规则保持不变。") +
+      draw(statuses);
+      notice.textContent = (trial ? "隔离试用，仅新增到试用工作区。" : "仅新增正式盯盘，已有手动规则保持不变。") +
         "到价提醒，缓冲 0%，每日一次。" + (trial ? "" : monitorHint);
       actions.append(action(trial ? "确认加入试用" : "确认加入正式盯盘", "primary",
         () => submit(items, reply.plan, token)));

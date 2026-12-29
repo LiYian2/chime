@@ -1,6 +1,8 @@
 import asyncio
+import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -87,7 +89,25 @@ print(json.dumps(dict(ok=True,action='price.quote',changed=False,checked_at_ms=t
 """
         )
         binary.chmod(0o700)
-        client = await self.connect("127.0.0.1/32", quote_binary=binary)
+        status = lib.path.parent / "summary.json"
+        now = time.time_ns() // 1000000
+        summary = {
+            "state": "ranked",
+            "head": 2,
+            "symbols": ["XSHE.000001", "XHKG.00386"],
+            "selected": 1,
+            "fresh": 2,
+            "eligible": 2,
+            "checked_at_ms": now,
+            "next_check_ms": now + 60000,
+        }
+        status.write_text(
+            json.dumps(dict(summary, notes="private-label", gap_percent="99.888"))
+        )
+        status.chmod(0o600)
+        client = await self.connect(
+            "127.0.0.1/32", quote_binary=binary, top_status=status
+        )
         request = {"symbols": ["XSHE.000001", "XHKG.00386"]}
 
         async def get(headers):
@@ -102,6 +122,11 @@ print(json.dumps(dict(ok=True,action='price.quote',changed=False,checked_at_ms=t
         self.assertEqual((a.status, b.status), (200, 200))
         self.assertEqual(a.headers["Cache-Control"], "no-store")
         data = await a.json()
+        self.assertEqual(data["top"], summary)
+        self.assertNotIn("private-label", str(data))
+        self.assertNotIn(
+            "top", await (await client.get("/api/sync", headers=first)).json()
+        )
         quotes = data["quotes"]
         self.assertEqual(quotes, (await b.json())["quotes"])
         self.assertEqual(quotes["XSHE.000001"]["price"], "11.75")
@@ -110,6 +135,16 @@ print(json.dumps(dict(ok=True,action='price.quote',changed=False,checked_at_ms=t
         self.assertEqual(quotes["XSHE.000001"]["state"], "live")
         self.assertNotIn("13.70", str(data))
         self.assertEqual(self.catalog.feed(), before)
+        for invalid in (
+            {"head": 1},
+            {"state": "arbitrary"},
+            {"symbols": ["XSHE.055555"]},
+            {"checked_at_ms": now - 600000, "next_check_ms": now - 500000},
+        ):
+            status.write_text(json.dumps({**summary, **invalid}))
+            fallback = await (await get(first)).json()
+            self.assertEqual(fallback["quotes"], quotes)
+            self.assertEqual(fallback["top"], {"state": "unavailable"})
         self.devices.revoke(self.device)
         self.assertEqual((await get(second)).status, 401)
         self.assertEqual((await get(first)).status, 200)

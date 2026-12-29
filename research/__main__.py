@@ -65,8 +65,16 @@ def parser():
         "device"
     )
     sub("watch-audit", help="核对新增权限的授权和撤销记录")
+    top = sub("top-scan", help="只读预览盘中主档前十，负值优先")
+    top.add_argument("--binary", type=Path, required=True)
+    rotation = sub("top-serve", help="主机专用的滚动主档盯盘")
+    rotation.add_argument("--mode", choices=("trial", "add"), required=True)
+    rotation.add_argument("--once", action="store_true")
+    for key in ("binary", "profile", "status"):
+        rotation.add_argument("--" + key, type=Path, required=True)
     serve = sub("serve", help="仅在指定 Linux 网卡和私有 IPv4 地址上启动只读 HTTPS")
     serve.add_argument("--quote-binary", type=Path, help="可选的只读 Chime 行情命令")
+    serve.add_argument("--top-status", type=Path, help="自动前十的临时摘要文件")
     serve.add_argument("--watch-socket", type=Path, help="可选的仅新增本机通道")
     gateway = sub("watch-serve", help="在私有 Unix 套接字处理经授权的盯盘预览和新增")
     gateway.add_argument("--mode", choices=("trial", "add"), required=True)
@@ -139,6 +147,22 @@ def execute(args):
         )
 
     catalog = Catalog(path, readonly=True)
+    if args.cmd == "top-scan":
+        import asyncio
+
+        from .top import preview
+
+        return asyncio.run(preview(catalog, args.binary))
+    if args.cmd == "top-serve":
+        import asyncio
+
+        from .top import Rotation
+
+        return asyncio.run(
+            Rotation(catalog, args.binary, args.profile, args.mode).run(
+                args.status, once=args.once
+            )
+        )
     if args.cmd == "watch-serve":
         from . import gateway
         from .rights import Rights
@@ -174,6 +198,7 @@ def execute(args):
             cert=args.cert,
             key=args.key,
             quote_binary=args.quote_binary,
+            top_status=args.top_status,
             watch_socket=args.watch_socket,
         )
     history = catalog.history(args.market, args.code)

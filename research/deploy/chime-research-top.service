@@ -1,0 +1,32 @@
+[Unit]
+Description=Chime live research primary-level ranking
+Wants=chime-monitor.service
+After=chime-monitor.service
+StartLimitIntervalSec=0
+ConditionFileIsExecutable=%h/.local/lib/chime/chime-desktop
+ConditionPathExists=%h/.local/share/chime-research/store/catalog.sqlite3
+ConditionPathExists=%h/.local/share/chime/workspace.json
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/chime-research/current
+RuntimeDirectory=chime-research-top
+RuntimeDirectoryMode=0700
+ExecStart=%h/.local/share/chime-research/.venv/bin/python -BEs -m research top-serve --mode add --binary %h/.local/lib/chime/chime-desktop --profile %h/.local/share/chime --status %t/chime-research-top/summary.json
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=no
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/chime
+ReadOnlyPaths=-%h/.local/share/chime/links
+InaccessiblePaths=-%h/Documents -%h/.ssh -%h/.gnupg -%h/.config/chime-research -%h/.local/share/chime-research/authority -%h/.local/share/chime-research/backups -%h/.local/share/chime-research/store/access.sqlite3
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=default.target

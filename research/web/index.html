@@ -89,12 +89,14 @@
                 <svg aria-hidden="true"><use href="#i-sort"/></svg>
                 <select id="sort" aria-label="排序方式">
                   <option value="date">研究日期</option>
+                  <option value="signed">负值优先</option>
                   <option value="nearest">距主档近</option>
                   <option value="code">代码升序</option>
                   <option value="modified">最近入库</option>
                 </select>
               </label>
             </div>
+            <button id="top-board" aria-haspopup="dialog" hidden></button>
           </div>
           <div class="columns" aria-hidden="true">
             <span>标的 <span id="count"></span></span><span>最新价</span><span>主档</span><span>距主档</span>

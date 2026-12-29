@@ -226,6 +226,24 @@ class RequestValidation(Library):
             valid["plan"], watch.preview(self.device, [self.item])["plan"]
         )
 
+    def test_an_automatic_level_can_be_pinned_while_a_manual_one_stays_protected(self):
+        refs, rows = [], []
+        for index, selected in enumerate([True, False, None], 1):
+            code = f"{index:06d}"
+            refs.append(self.publish(code=code))
+            rule = bridge.preview(self.writer.history("XSHE", code)[0], "base")
+            rule.update(id=f"other-{index}", deleted=False, is_enabled=True)
+            if selected is not None:
+                rule["auto_selected"] = selected
+            rows.append(rule)
+        watch = self.listing(rows)
+        badges = watch.inspect(self.device, refs)["items"]
+        self.assertEqual([r["status"] for r in badges], ["ready", "ready", "exists"])
+        self.assertIs(badges[0].get("automatic"), True)
+        self.assertNotIn("automatic", badges[1])
+        self.assertTrue(watch.preview(self.device, refs[:2])["plan"])
+        self.assertIsNone(watch.preview(self.device, refs)["plan"])
+
     def test_existing_and_retired_rules_block_new_batches_without_disclosing_private_fields(
         self,
     ):

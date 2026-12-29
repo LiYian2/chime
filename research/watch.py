@@ -101,6 +101,12 @@ def _check_existing(review, rows):
                 break
             if row["deleted"] or _target(row) != _target(rule):
                 continue
+            # A host-managed match may leave the ranking on the next scan.
+            # Confirming a manual match pins it under a separate rule ID.
+            if row.get("auto_selected") is not None:
+                if row["auto_selected"] and entry["status"] == "ready":
+                    entry["automatic"] = True
+                continue
             if not row["is_enabled"] or (
                 row["expires_at_ms"] is not None and row["expires_at_ms"] <= now
             ):
@@ -149,7 +155,9 @@ def _mark_duplicates(review):
             )
 
 
-class Watch:
+class Desktop:
+    """An explicit, verified local CLI destination shared by the host services."""
+
     def __init__(
         self, catalog: Catalog, binary: Path, profile: Path, mode: str = "trial"
     ):
@@ -159,8 +167,6 @@ class Watch:
         self.binary = binary
         self.profile = profile
         self.mode = mode
-        self._plans = {}
-        self._lock = threading.Lock()
 
     def _paths(self):
         """Validate the host's explicit destination without provisioning a profile."""
@@ -249,6 +255,7 @@ class Watch:
             and type(r.get("target_price")) in (int, float)
             and math.isfinite(r["target_price"])
             and type(r.get("is_enabled")) is bool
+            and type(r.get("auto_selected")) in (bool, type(None))
             and type(r.get("deleted")) is bool
             and type(r.get("expires_at_ms")) in (int, type(None))
             and "expires_at_ms" in r
@@ -256,6 +263,15 @@ class Watch:
         ):
             raise WatchError(503, "无法核对 Chime 的价位列表。")
         return reply["version"], rows
+
+
+class Watch(Desktop):
+    """Browser requests are limited to inspecting, previewing and adding."""
+
+    def __init__(self, catalog, binary, profile, mode="trial"):
+        super().__init__(catalog, binary, profile, mode)
+        self._plans = {}
+        self._lock = threading.Lock()
 
     @contextmanager
     def _snapshot(self, refs, *, purpose):

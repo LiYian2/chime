@@ -86,6 +86,8 @@ class Feed:
         self.error_on_add = 0
         self.lose_receipt = ""
         self.live_ttl = 15000
+        self.board = None
+        self.automatic = set()
 
     def route(self, route):
         req = route.request
@@ -153,9 +155,10 @@ class Feed:
                         "source": None,
                         "valid_until_ms": None,
                     }
-            route.fulfill(
-                json={"checked_at_ms": now, "refresh_ms": 10000, "quotes": quotes}
-            )
+            reply = {"checked_at_ms": now, "refresh_ms": 10000, "quotes": quotes}
+            if self.board:
+                reply["top"] = self.board
+            route.fulfill(json=reply)
             return
         operations = {"api/watch/inspect", "api/watch/preview", "api/watch/add"}
         if path in operations and req.method == "POST":
@@ -194,6 +197,8 @@ class Feed:
                 else:
                     status, reason = "ready", "可加入"
                 rows.append(dict(**item, status=status, reason=reason))
+                if pair in self.automatic:
+                    rows[-1]["automatic"] = True
             reply = {"mode": self.mode, "items": rows}
             if add:
                 reply.update(receipt="ephemeral-receipt", replayed=False)
@@ -506,6 +511,73 @@ def lifecycle(browser):
         ctx.close()
 
 
+def ranking_board(browser, width):
+    ctx = browser.new_context(
+        viewport={"width": width, "height": 700},
+        locale="zh-CN",
+        color_scheme="dark" if width == 320 else "light",
+        is_mobile=width < 700,
+        has_touch=width < 700,
+        service_workers="block",
+    )
+    try:
+        feed = Feed()
+        feed.rows = [
+            instrument(i, "样本" + str(i), str(600000 + i), id="top-" + str(i))
+            for i in range(1, 11)
+        ]
+        feed.board = {
+            "head": 10,
+            "state": "all_negative",
+            "symbols": ["XSHG." + str(600000 + i) for i in range(1, 11)],
+            "selected": 0,
+            "checked_at_ms": 1795149015000,
+            "next_check_ms": 1795149075000,
+            "fresh": 10,
+            "eligible": 10,
+        }
+        ctx.route("**/*", feed.route)
+        page = ctx.new_page()
+        page.set_default_timeout(3500)
+        page.on("pageerror", lambda err: feed.errors.append(str(err)))
+        page.goto(ORIGIN)
+        status = page.locator("#top-board")
+        expect(status).to_contain_text("前十全负", timeout=2500)
+        status.click()
+        panel = page.get_by_role("dialog")
+        expect(panel).to_contain_text("仅提醒")
+        expect(panel).to_contain_text("负值优先")
+        expect(panel.locator(".top-row")).to_have_count(10)
+        expect(panel.locator(".top-row").first).to_contain_text("样本1")
+        expect(panel.locator(".top-row").first).to_contain_text("−2.50%")
+        viewport_check(page)
+        panel.locator(".top-row").first.click()
+        expect(page.locator("#detail")).to_contain_text("样本1")
+        assert not feed.previews and not feed.additions
+        feed.board.update(state="ranked", selected=9)
+        feed.mode = "add"
+        feed.automatic = {("top-1", "base")}
+        page.get_by_role("button", name="立即同步").click()
+        expect(page.locator("#detail")).to_contain_text("固定")
+        page.get_by_role("button", name="选择 复核线").click()
+        page.get_by_role("button", name="核对加入").click()
+        expect(panel).to_contain_text("保留为手动档")
+        page.get_by_role("button", name="返回选档").click()
+        if width < 700:
+            page.get_by_role("button", name="返回列表").click()
+        expect(status).to_contain_text("自动盯盘 9")
+        viewport_check(page)
+        assert not feed.additions and not feed.errors, feed.errors
+        assert not page.evaluate(
+            "Object.values(localStorage).join().includes('all_negative')"
+        )
+        ctx.set_offline(True)
+        expect(status).to_be_hidden()
+        print("top ten and pinning", width, "OK", flush=True)
+    finally:
+        ctx.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chrome")
@@ -516,6 +588,7 @@ def main():
             lifecycle(browser)
             trading_boundaries(browser)
             for width in (1280, 390, 320):
+                ranking_board(browser, width)
                 exercise(browser, width)
         finally:
             browser.close()

@@ -629,6 +629,29 @@ dialog::backdrop { background: rgb(7 25 21 / 52%); }
 .review-entry strong { font-weight: 600; }
 .review-note { background: var(--quiet); border-radius: 10px; padding: .65rem .9rem; }
 .review-actions { display: flex; justify-content: flex-end; gap: .45rem; }
+#top-board {
+  width: 100%; display: flex; justify-content: space-between; align-items: center;
+  padding: .48rem .75rem; min-height: 40px; margin-bottom: .5rem; gap: .4rem;
+  color: var(--accent); background: var(--tint); font-size: .84rem;
+}
+#top-board.negative { color: var(--amber); background: var(--warm); }
+#top-board:disabled { background: var(--quiet); color: var(--muted); opacity: 1; cursor: default; }
+.top-row {
+  display: grid; width: 100%; grid-template-columns: 1.28rem minmax(0, 1fr) auto auto;
+  align-items: center; gap: .55rem; font-size: .9rem;
+  border-bottom: 1px solid var(--line); text-align: right; padding: .65rem .25rem;
+}
+.top-row:hover { background: var(--quiet); }
+.top-row > * { min-width: 0; }
+.top-row strong, .top-row small { display: block; overflow-wrap: anywhere; }
+.top-row small { margin-top: .15rem; }
+.top-symbol { text-align: left; }
+.rank-number { color: var(--accent); text-align: center; }
+.board-gap { min-width: 4.5rem; overflow-wrap: anywhere; }
+@media (max-width: 25rem) {
+  .top-row { font-size: .8rem; gap: .3rem; padding-inline: 0; grid-template-columns: 1.1rem minmax(0,1fr) minmax(0,4.2rem) minmax(0,4.2rem); }
+  .board-gap { min-width: 0; }
+}
 @media (max-width: 27rem) {
   #tray { padding-inline: .75rem; }
   #tray button, .review-actions button { font-size: .87rem; padding-inline: .6rem; }

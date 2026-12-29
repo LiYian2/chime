@@ -81,6 +81,7 @@ def application(
     host: str,
     network: str,
     quote_binary: Path | None = None,
+    top_status: Path | None = None,
     watch_socket: Path | None = None,
 ):
     if not catalog.readonly:
@@ -241,6 +242,10 @@ def application(
             if not isinstance(data, dict) or data.keys() != {"symbols"}:
                 return error(400)
             feed = await quotes.read(data["symbols"])
+            if top_status:
+                from .top import read_status
+
+                feed["top"] = await asyncio.to_thread(read_status, top_status, catalog)
         except (ValueError, LookupError):
             return error(400)
         if not await identity(request):
@@ -334,6 +339,7 @@ def serve(
     cert: Path,
     key: Path,
     quote_binary=None,
+    top_status=None,
     watch_socket=None,
 ):
     ip = ipaddress.IPv4Address(bind)
@@ -352,6 +358,7 @@ def serve(
         host=f"{ip}:{port}",
         network=network,
         quote_binary=quote_binary,
+        top_status=top_status,
         watch_socket=watch_socket,
     )
     private_file(key)
