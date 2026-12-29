@@ -29,6 +29,22 @@ impl Start {
 
 pub fn handle() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    if args.first().is_some_and(|v| v == "--codex-hook")
+        || (args.first().is_some_and(|v| v == "--data-dir")
+            && args.get(2).is_some_and(|v| v == "--codex-hook"))
+    {
+        // Hook output is part of Codex's control protocol. Even on failure
+        // return no output, and never acquire the workspace writer.
+        if args == ["--codex-hook"]
+            || matches!(args.as_slice(), [opt, path, cmd] if opt=="--data-dir" && !path.is_empty() && cmd=="--codex-hook")
+        {
+            if let Ok(profile) = Profile::load() {
+                crate::codex_hook::forward(&profile.dir);
+            }
+        }
+        return Ok(true);
+    }
     if args == ["--version"] {
         println!("Chime {}", env!("CARGO_PKG_VERSION"));
         return Ok(true);
@@ -72,6 +88,8 @@ pub fn handle() -> Result<bool, String> {
     let change = match options.as_slice() {
         [arg] if arg == "--help" => {
             println!("{HELP}");
+            #[cfg(unix)]
+            println!("  --codex-hook                转发本机 Codex 事件状态，不返回决定");
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             println!("  --monitor                   无界面持续盯盘与同步，打开桌面时自动让位");
             return Ok(true);

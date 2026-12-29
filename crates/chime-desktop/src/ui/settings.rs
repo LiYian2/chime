@@ -22,6 +22,8 @@ impl Chime {
         self.quick_settings(ui, now);
         self.clipboard_settings(ui);
         if !demo {
+            #[cfg(unix)]
+            self.codex_card(ui);
             self.verre_card(ui);
         }
         ui.card().w_fill().gap(12).p(15).children(|ui| {

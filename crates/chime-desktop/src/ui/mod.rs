@@ -2,6 +2,8 @@ mod alarms;
 mod audit;
 pub(crate) mod bookmarks;
 pub(crate) mod brief;
+#[cfg(unix)]
+mod codex;
 mod journal;
 pub(crate) mod quick;
 mod settings;
@@ -112,6 +114,8 @@ pub(crate) struct Panel {
     watch: watch::View,
     brief: Option<crate::briefing::Slot>,
     verre: verre::Form,
+    #[cfg(unix)]
+    codex_expanded: bool,
     error: Option<String>,
     saved: Option<(String, i64)>,
     packs: Option<Vec<chime_core::PetPack>>,
@@ -256,6 +260,8 @@ impl Chime {
                     .gap(14)
                     .children(|ui| match self.panel.page {
                         Page::Tasks => {
+                            #[cfg(unix)]
+                            self.codex_strip(ui);
                             self.verre_strip(ui);
                             self.tasks_ui(ui, now)
                         }

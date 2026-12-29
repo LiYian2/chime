@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}],
+    "PermissionRequest": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}],
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}],
+    "Interrupt": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/chime-desktop\" --codex-hook", "timeout": 2}]}]
+  }
+}

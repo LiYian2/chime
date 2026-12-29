@@ -25,6 +25,24 @@ impl Panel {
 }
 
 impl Chime {
+    pub(crate) fn agent_label(&self) -> Option<String> {
+        #[cfg(unix)]
+        if let Some(label) = self.codex.pending() {
+            return Some(label);
+        }
+        self.verre.pet_label()
+    }
+    pub(crate) fn show_agent_activity(&mut self) {
+        #[cfg(unix)]
+        if self.codex.enabled() {
+            self.panel.page = Page::Tasks;
+            self.panel.codex_expanded = true;
+            if self.verre.pet_label().is_none() {
+                return;
+            }
+        }
+        self.panel.show_verre();
+    }
     pub(super) fn verre_card(&mut self, ui: &mut Ui<'_>) {
         ui.card().w_fill().p(15).gap(9).children(|ui| {
             let active = self.verre.enabled();

@@ -8,6 +8,48 @@ fn demo() -> Chime {
     Chime::new(desk, profile, None)
 }
 
+#[cfg(unix)]
+#[test]
+fn local_codex_panel_is_opt_in_silent_and_does_not_persist_or_sync_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let test_dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = test_dir.path().canonicalize().unwrap();
+    let profile = Profile::local(dir.clone());
+    let desk = profile.open(now_ms()).unwrap();
+    let original = std::fs::read(dir.join("workspace.json")).unwrap();
+    let mut p = PanelTest::new(Chime::new(desk, profile, None), 540., 2200., ui::light());
+    p.app.codex.test_socket = Some(dir.join("test-codex.sock"));
+    p.click("设置");
+    assert!(p.labels().contains("接收 Codex 状态"));
+    assert!(!dir.join(".codex-hook.sock").exists());
+    p.click("接收 Codex 状态");
+    assert!(dir.join(".codex-hook.sock").exists(), "{}", p.labels());
+    p.app.codex.live(
+        crate::codex_live::Event::Active {
+            id: 5432110,
+            approval: true,
+            input: false,
+        },
+        now_ms(),
+    );
+    p.click("待办");
+    assert!(p.labels().contains("待批准 1"), "{}", p.labels());
+    p.click("会话详情");
+    let text = p.labels();
+    assert!(
+        text.contains("Codex #1") && !text.contains("5432110"),
+        "{text}"
+    );
+    p.click("设置");
+    p.click("停止接收");
+    assert!(!dir.join(".codex-hook.sock").exists());
+    assert_eq!(std::fs::read(dir.join("workspace.json")).unwrap(), original);
+    p.click("待办");
+    assert!(!p.labels().contains("待批准"));
+}
 struct Overlay(Chime);
 
 struct QuickWindow(Chime);

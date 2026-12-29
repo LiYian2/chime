@@ -4,6 +4,12 @@ mod bookmarks;
 mod bridge;
 mod briefing;
 mod calendar;
+#[cfg(unix)]
+mod codex_hook;
+#[cfg(unix)]
+mod codex_live;
+#[cfg(unix)]
+mod codex_status;
 mod commands;
 mod exchange;
 #[cfg(test)]
@@ -100,6 +106,8 @@ struct Chime {
     briefs: ui::brief::Briefs,
     verre: verre::Monitor,
     #[cfg(unix)]
+    codex: codex_status::Monitor,
+    #[cfg(unix)]
     push: push::Push,
     #[cfg(unix)]
     phone: Option<phone::Phone>,
@@ -126,6 +134,8 @@ impl Chime {
             market: market::Market::new(&profile.dir),
             briefs: Default::default(),
             verre: verre::Monitor::default(),
+            #[cfg(unix)]
+            codex: Default::default(),
             #[cfg(unix)]
             push: push::Push::load(&profile),
             #[cfg(unix)]
@@ -200,12 +210,15 @@ impl Chime {
             .last()
             .filter(|e| (0..3000).contains(&now.saturating_sub(e.stamp.at_ms)))
             .map(|e| &e.kind);
+        let agent_label = self.agent_label();
         let action = match recent {
             _ if dx > 0.5 => PetAction::RunRight,
             _ if dx < -0.5 => PetAction::RunLeft,
             _ if due > 0 => PetAction::AlertTodo,
             _ if price > 0 => PetAction::AlertStock,
             _ if self.verre.summary().is_some_and(|s| s.failed_count > 0) => PetAction::AlertTodo,
+            #[cfg(unix)]
+            _ if self.codex.pending().is_some() => PetAction::Waiting,
             _ if self
                 .verre
                 .summary()
@@ -224,7 +237,7 @@ impl Chime {
             format!("{due} 条提醒")
         } else if price > 0 {
             format!("{price} 条价位")
-        } else if let Some(label) = self.verre.pet_label() {
+        } else if let Some(label) = agent_label {
             label
         } else if count > 0 {
             format!("待办 {count}")
@@ -289,8 +302,8 @@ impl Chime {
                         } else {
                             if price > 0 {
                                 self.panel.show_market();
-                            } else if self.verre.pet_label().is_some() {
-                                self.panel.show_verre();
+                            } else if self.agent_label().is_some() {
+                                self.show_agent_activity();
                             }
                             ui.open_window(Window::MAIN, panel_options())
                         }
@@ -420,6 +433,8 @@ impl App for Chime {
             self.platform = Some(Platform::new(app.waker(), self.instance.take()));
             if !self.profile.is_demo() {
                 self.verre.restore(&self.profile.dir, app.waker());
+                #[cfg(unix)]
+                self.codex.restore(&self.profile.dir, app.waker());
             }
             #[cfg(unix)]
             if let Some(owner) = self.owner.as_ref().filter(|_| !self.profile.is_demo()) {
@@ -475,6 +490,8 @@ impl App for Chime {
                         self.panel.show_brief(slot);
                     } else if id == verre::SYSTEM_ID {
                         self.panel.show_verre();
+                    } else if id == "chime-codex" {
+                        self.show_agent_activity();
                     } else {
                         self.panel.show_occurrence(id);
                     }
@@ -544,6 +561,8 @@ impl App for Chime {
         let price_wake = self.check_market(app, now);
         let alarm_wake = self.check_alarms(app, now);
         let deadlines = alarm_wake.into_iter().chain(price_wake).chain(brief_wake);
+        #[cfg(unix)]
+        let deadlines = deadlines.chain(self.update_codex(now));
         #[cfg(unix)]
         let deadlines = deadlines.chain(self.push.tick(self.desk.data(), now, app.waker()));
         if let Some(timer) = &self.timer {
