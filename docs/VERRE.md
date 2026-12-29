@@ -1,6 +1,6 @@
 # Verre 本机状态
 
-Chime 支持 Verre 0.8.7 和 0.8.8 的协议版本 1。默认关闭，演示模式不连接。两台电脑分别授权，只显示各自的本机状态。
+Chime 支持 Verre 0.8.7、0.8.8 和 0.8.10 的协议版本 1。默认关闭，演示模式不连接。两台电脑分别授权，只显示各自的本机状态。单独从终端或 Codex 桌面端启动的任务请看 [Codex 本机状态](CODEX.md)。
 
 ## 连接与退出
 
@@ -11,7 +11,9 @@ Chime 支持 Verre 0.8.7 和 0.8.8 的协议版本 1。默认关闭，演示模�
 
 ## 计数怎么读
 
-待办页顶部显示「运行 1 · 新完成 1 · 待回答 1」。展开「详情」可按 Agent 查看数量，先列出需要处理的状态。点「已阅」仅清零 Chime 本机的完成数，不会改变 Verre 中的未读状态。
+待办页顶部显示「运行 1 · 新完成 1 · 待回答 1」。展开「详情」可看到「待处理　Codex #2」等根会话，优先列出需要处理的会话。编号在本次连接中保持稳定。点「已阅」仅清零 Chime 本机的完成数，不会改变 Verre 中的未读状态。
+
+在 [0.8.10 的适配器](https://github.com/EveningStudy/verre/blob/v0.8.10/crates/verre-agent-codex/src/session.rs#L1000-L1009) 中，审批和提问都可能表现为等待输入。Chime 只显示可验证的状态。若等待输入且没有明确的问题标记，就显示「待处理」。若有非阻塞问题且仍在运行，详情会标出「待回答 · 运行中」，汇总只算一次。可对照 [Verre 侧栏的状态判断](https://github.com/EveningStudy/verre/blob/v0.8.10/apps/web/src/state/threadState.ts#L18-L37)。
 
 - [`threads.active`](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L50-L52) 给出当前活跃的根会话。过滤归档、内部会话及子会话，按根会话去重。每个根会话只归入一个状态。
 - 「失败」优先级最高，要求状态为 `error` 且仍有未查阅的失败标记。其余会话中，`openQuestion` 为真时显示「待回答」。[非阻塞问题](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L141)可能从等待输入一直保留到回合结束，状态转为空闲时不会重复提醒。其余等待输入的会话显示「待处理」，仍在运行的会话计入「运行」。详见 [0.8.7 的活动筛选](https://github.com/EveningStudy/verre/blob/v0.8.7/crates/verre-core/src/service.rs#L1954-L1971) 和 [0.8.8 的对应实现](https://github.com/EveningStudy/verre/blob/v0.8.8/crates/verre-core/src/service.rs#L1954-L1971)。
@@ -43,7 +45,7 @@ CHIME_VERRE_FIXTURE="$dir" cargo test -p chime-desktop --bin chime-desktop local
 
 ## 用官方空白服务验证连接
 
-macOS 上还可用 [Verre v0.8.7](https://github.com/EveningStudy/verre/tree/v0.8.7) 的 `verre-cli` 做一次独立验证。请从可信的官方源码使用 `cargo build --locked --no-default-features -p verre-cli` 构建无 Agent 适配器版本，然后在 Chime 源码目录运行下列测试，将示例路径替换为刚刚构建的 CLI 的绝对路径。
+macOS 上还可用 [Verre v0.8.10](https://github.com/EveningStudy/verre/releases/tag/v0.8.10) 的官方 CLI 做一次独立验证，或从可信的官方源码使用 `cargo build --locked --no-default-features -p verre-cli` 构建无 Agent 适配器版本。在 Chime 源码目录运行下列测试，将示例路径替换为 CLI 的绝对路径。
 
 ```sh
 CHIME_VERRE_TEST_BIN=/path/to/verre/target/debug/verre \

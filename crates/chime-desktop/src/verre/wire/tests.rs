@@ -36,6 +36,14 @@ fn exchange(socket: &mut TcpStream, route: &str, reply: Value) {
 }
 
 fn serve(listener: &TcpListener, login: bool) -> tungstenite::WebSocket<TcpStream> {
+    serve_version(listener, login, "0.8.7")
+}
+
+fn serve_version(
+    listener: &TcpListener,
+    login: bool,
+    version: &str,
+) -> tungstenite::WebSocket<TcpStream> {
     let (mut socket, _) = listener.accept().unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -43,7 +51,7 @@ fn serve(listener: &TcpListener, login: bool) -> tungstenite::WebSocket<TcpStrea
     exchange(
         &mut socket,
         "GET /api/health ",
-        json!({"ok":true,"version":"0.8.7"}),
+        json!({"ok":true,"version":version}),
     );
     if login {
         exchange(
@@ -201,7 +209,8 @@ fn benchmark_fixture_exposes_only_synthetic_counts_and_removes_its_grant_on_exit
         .collect::<Vec<_>>()
         .join(" ");
     assert!(labels.contains("运行 1 · 新完成 1 · 待回答 1"));
-    assert!(labels.contains("待回答　Codex 1"));
+    assert!(labels.contains("待回答　Codex #1"));
+    assert!(labels.contains("运行中　Codex #2"));
     assert!(!labels.contains("private") && !labels.contains("synthetic"));
     let button = tree
         .nodes
@@ -283,6 +292,30 @@ fn background_reconnects_with_the_exchanged_session_and_forgetting_stops_it() {
     assert!(!monitor.enabled());
     assert!(auth::load(path).unwrap().is_none());
     server.join().unwrap();
+}
+
+#[test]
+fn verre_0810_read_only_connection_handles_extra_flags_without_inferring_approval() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut access = local(&listener);
+    let server = thread::spawn(move || {
+        let mut ws = serve_version(&listener, false, "0.8.10");
+        send(
+            &mut ws,
+            json!({"id":1,"result":{"version":"0.8.10","remoteClient":false,"protocolVersion":1}}),
+        );
+        let mut waiting = summary("awaiting_input");
+        waiting["autoDeny"] = json!(false);
+        active(&mut ws, 2, vec![waiting]);
+        ws.close(None).unwrap();
+    });
+    let mut states = Vec::new();
+    let result = listen(&mut access, &Link::default(), |event, _| states.push(event));
+    assert_eq!(result, Err(Fault::Offline));
+    server.join().unwrap();
+    assert!(
+        matches!(&states[..], [Event::State(s)] if s.pending_count == 1 && s.question_count == 0)
+    );
 }
 
 #[test]
@@ -469,7 +502,7 @@ fn with_empty_verre(grant: Option<&std::path::Path>) {
     let dir = grant.unwrap_or_else(|| chime.path());
     assert!(!client.poll(dir));
     assert!(client.summary().is_some(), "{}", client.status());
-    assert_eq!(client.status(), "运行 0 · 新完成 0");
+    assert_eq!(client.status(), "已连接 · 暂无活跃会话");
     if grant.is_some() {
         assert!(auth::load(dir).unwrap().is_some());
         drop(client);

@@ -49,7 +49,7 @@ impl Chime {
                 ui.text("仅统计本次连接实际收到的完成轮次。断线期间不补算。")
                     .muted().text_sm();
             } else if self.panel.verre.editing {
-                ui.text("支持 Verre 0.8.7 和 0.8.8。请粘贴本机启动链接，或默认端口的本机会话。").text_sm();
+                ui.text("支持 Verre 0.8.7、0.8.8 和 0.8.10。请粘贴本机启动链接，或默认端口的本机会话。").text_sm();
                 ui.text("本机授权权限较广。协议会附带标题和预览，Chime 只提取状态，不打开对话、不审批、不回复。").text_sm();
                 let form = &mut self.panel.verre;
                 let enter = ui.text_input(&mut form.input)
@@ -72,7 +72,7 @@ impl Chime {
                     }
                 });
             } else {
-                ui.text("汇总 Agent 的运行、完成和待处理状态。授权和状态均不参与同步。").muted().text_sm();
+                ui.text("未连接 Verre。连接后仅显示它可见的本机根会话。授权和状态均不参与同步。").muted().text_sm();
             }
             if let Some(warning) = self.verre.warning {
                 let color = amber(ui);
@@ -117,21 +117,19 @@ impl Chime {
     fn verre_details(&mut self, ui: &mut Ui<'_>) {
         use VerreAgentPhase::*;
         if let Some(active) = self.verre.summary() {
-            let groups = active.groups();
-            for (kind, label) in [
-                (NeedsAttention, "待处理"),
-                (Question, "待回答"),
-                (Failed, "失败"),
-                (Running, "运行中"),
-            ] {
-                let names = groups
-                    .iter()
-                    .filter(|(phase, _, _)| *phase == kind)
-                    .map(|(_, name, total)| format!("{name} {total}"))
-                    .collect::<Vec<_>>();
-                if !names.is_empty() {
-                    ui.text(format!("{label}　{}", names.join(" · "))).text_sm();
-                }
+            ui.text("仅显示本机 Verre 提供的根会话。编号只在本次连接中有效。")
+                .muted()
+                .text_sm();
+            for row in self.verre.sessions() {
+                let label = match row.phase {
+                    NeedsAttention => "待处理",
+                    Question if row.running => "待回答 · 运行中",
+                    Question => "待回答",
+                    Failed => "失败",
+                    Running => "运行中",
+                };
+                ui.text(format!("{label}　{} #{}", row.agent, row.number))
+                    .text_sm();
             }
             if active.pending_count > 0 {
                 ui.text("待处理可能是审批或提问，请在 Verre 中查看。")
@@ -177,6 +175,10 @@ mod tests {
         let mut target = Offscreen::new(460., 490., 1.).unwrap();
         ctx.frame(&mut target, &mut app);
         assert!(!app.0.verre.enabled());
+        assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node
+            .label()
+            .or_else(|| node.value())
+            .is_some_and(|text| text.contains("未连接 Verre"))));
         let secret = "a".repeat(64);
         app.0.panel.verre.editing = true;
         app.0.panel.verre.input = secret.clone();
@@ -191,6 +193,7 @@ mod tests {
             .join(" ");
         assert!(labels.contains("标题和预览"));
         assert!(labels.contains("本机授权"));
+        assert!(labels.contains("0.8.10"));
         assert!(!labels.contains(&secret));
         assert!(!dir.path().join("verre.session").exists());
     }

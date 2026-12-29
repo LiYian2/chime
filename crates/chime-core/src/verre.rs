@@ -81,13 +81,55 @@ impl VerreThreadSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThreadState {
+    agent: &'static str,
+    phase: VerreAgentPhase,
+    running: bool,
+}
+
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct VerreStatusSummary {
+    /// A running thread with a nonblocking question contributes to both counts.
     pub running_count: usize,
     pub pending_count: usize,
     pub question_count: usize,
     pub failed_count: usize,
-    threads: BTreeMap<String, (&'static str, VerreAgentPhase)>,
+    threads: BTreeMap<String, ThreadState>,
+}
+
+/// Safe to render locally. The original thread ID never leaves this module.
+pub struct VerreSession {
+    pub agent: &'static str,
+    pub number: usize,
+    pub phase: VerreAgentPhase,
+    pub running: bool,
+}
+
+/// Kept only for the lifetime of one monitor. A thread may become idle,
+/// disappear from the active list and later resume under the same number.
+#[derive(Default)]
+pub struct VerreNumbers(BTreeMap<String, usize>);
+
+impl VerreNumbers {
+    pub fn rows(&mut self, summary: &VerreStatusSummary) -> Vec<VerreSession> {
+        let mut rows = Vec::with_capacity(summary.threads.len());
+        for (id, state) in &summary.threads {
+            let number = self.0.get(id).copied().unwrap_or_else(|| {
+                let next = self.0.len() + 1;
+                self.0.insert(id.clone(), next);
+                next
+            });
+            rows.push(VerreSession {
+                agent: state.agent,
+                number,
+                phase: state.phase,
+                running: state.running,
+            });
+        }
+        rows.sort_unstable_by_key(|row| (row.phase, row.number));
+        rows
+    }
 }
 
 impl fmt::Debug for VerreStatusSummary {
@@ -106,14 +148,20 @@ impl VerreStatusSummary {
         let mut result = Self::default();
         for thread in threads.into_iter().filter(|t| t.visible_root()) {
             if let Some(phase) = thread.phase() {
-                result
-                    .threads
-                    .insert(thread.id, (thread.agent_id.label(), phase));
+                result.threads.insert(
+                    thread.id,
+                    ThreadState {
+                        agent: thread.agent_id.label(),
+                        phase,
+                        running: matches!(thread.status, Status::Running),
+                    },
+                );
             }
         }
-        for (_, phase) in result.threads.values() {
-            match phase {
-                VerreAgentPhase::Running => result.running_count += 1,
+        for state in result.threads.values() {
+            result.running_count += usize::from(state.running);
+            match state.phase {
+                VerreAgentPhase::Running => (),
                 VerreAgentPhase::NeedsAttention => result.pending_count += 1,
                 VerreAgentPhase::Question => result.question_count += 1,
                 VerreAgentPhase::Failed => result.failed_count += 1,
@@ -123,17 +171,22 @@ impl VerreStatusSummary {
     }
 
     pub fn needs_notice_since(&self, previous: &Self) -> bool {
-        self.threads.iter().any(|(id, (_, phase))| {
-            *phase != VerreAgentPhase::Running
-                && previous.threads.get(id).map(|(_, old)| old) != Some(phase)
+        self.threads.iter().any(|(id, state)| {
+            state.phase != VerreAgentPhase::Running
+                && previous.threads.get(id).map(|old| old.phase) != Some(state.phase)
         })
     }
 
     /// Actionable states first. Only the fixed agent labels leave this module.
     pub fn groups(&self) -> Vec<(VerreAgentPhase, &'static str, usize)> {
         let mut counts = BTreeMap::new();
-        for &(name, phase) in self.threads.values() {
-            *counts.entry((phase, name)).or_default() += 1;
+        for state in self.threads.values() {
+            *counts.entry((state.phase, state.agent)).or_default() += 1;
+            if state.running && state.phase != VerreAgentPhase::Running {
+                *counts
+                    .entry((VerreAgentPhase::Running, state.agent))
+                    .or_default() += 1;
+            }
         }
         counts
             .into_iter()

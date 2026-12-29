@@ -73,7 +73,7 @@ struct Login {
 }
 
 fn supported(version: &str) -> bool {
-    matches!(version, "0.8.7" | "0.8.8")
+    matches!(version, "0.8.7" | "0.8.8" | "0.8.10")
 }
 
 // Axum's bounded, fixed-length JSON responses on the same connection as

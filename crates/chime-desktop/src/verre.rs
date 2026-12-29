@@ -2,7 +2,10 @@ mod auth;
 mod wire;
 
 use auth::Access;
-use chime_core::VerreStatusSummary;
+use chime_core::{
+    verre::{VerreNumbers, VerreSession},
+    VerreStatusSummary,
+};
 use cpui::Waker;
 use std::{
     path::Path,
@@ -108,13 +111,14 @@ enum Status {
     #[default]
     Off,
     Connecting,
-    Online(VerreStatusSummary),
+    Online(VerreStatusSummary, Vec<VerreSession>),
     Lost(Fault),
 }
 
 #[derive(Default)]
 pub(crate) struct Monitor {
     state: Status,
+    numbers: VerreNumbers,
     worker: Option<Worker>,
     pub warning: Option<&'static str>,
     pub completed: usize,
@@ -216,8 +220,15 @@ impl Monitor {
 
     pub fn summary(&self) -> Option<&VerreStatusSummary> {
         match &self.state {
-            Status::Online(summary) => Some(summary),
+            Status::Online(summary, _) => Some(summary),
             _ => None,
+        }
+    }
+
+    pub fn sessions(&self) -> &[VerreSession] {
+        match &self.state {
+            Status::Online(_, rows) => rows,
+            _ => &[],
         }
     }
 
@@ -229,7 +240,14 @@ impl Monitor {
             Status::Lost(Fault::Denied) => "授权未通过，请重新连接".to_owned(),
             Status::Lost(Fault::Incompatible) => "版本或协议不兼容".to_owned(),
             Status::Lost(Fault::Stopped) => "监测已停止".to_owned(),
-            Status::Online(summary) => {
+            Status::Online(_, sessions) if sessions.is_empty() => {
+                let mut text = String::from("已连接 · 暂无活跃会话");
+                if self.completed > 0 {
+                    text.push_str(&format!(" · 新完成 {}", self.completed));
+                }
+                text
+            }
+            Status::Online(summary, _) => {
                 let mut text =
                     format!("运行 {} · 新完成 {}", summary.running_count, self.completed);
                 if let Some(note) = self.pet_label() {
@@ -272,7 +290,8 @@ impl Monitor {
                 let notify = self
                     .summary()
                     .is_some_and(|old| summary.needs_notice_since(old));
-                self.state = Status::Online(summary);
+                let sessions = self.numbers.rows(&summary);
+                self.state = Status::Online(summary, sessions);
                 return notify;
             }
             Ok(Event::Completed) => self.completed = self.completed.saturating_add(1),
@@ -296,6 +315,113 @@ mod tests {
         Event::State(VerreStatusSummary::active(
             serde_json::from_value(rows).unwrap(),
         ))
+    }
+
+    fn display(state: &mut Monitor) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::local(dir.path().to_owned());
+        let desk = profile.open(crate::calendar::now_ms()).unwrap();
+        let mut app = crate::Chime::new(desk, profile, None);
+        app.panel.show_verre();
+        app.verre = std::mem::take(state);
+        let mut ctx = cpui::Context::new(crate::ui::light());
+        let mut surface = cpui::Offscreen::new(480., 550., 1.).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        *state = std::mem::take(&mut app.verre);
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn snapshot(rows: &[(&str, &str, bool)]) -> Event {
+        let threads = rows
+            .iter()
+            .map(|(id, status, question)| {
+                serde_json::from_value(serde_json::json!({
+                    "id":id, "status":status, "agentId":"codex", "openQuestion":question,
+                    "parent":null,"archived":false,"internal":false,"unseenFailureId":null,
+                    "title":"private-title","preview":"private-message","cwd":"private-dir"
+                }))
+                .unwrap()
+            })
+            .collect();
+        Event::State(VerreStatusSummary::active(threads))
+    }
+
+    #[test]
+    fn details_distinguish_two_codex_threads_through_a_status_swap_and_reentry() {
+        let mut m = Monitor::default();
+        m.observe(Ok(snapshot(&[
+            ("private-a", "running", false),
+            ("private-b", "awaiting_input", false),
+        ])));
+        let initial = display(&mut m);
+        assert!(
+            initial.contains("运行中　Codex #1") && initial.contains("待处理　Codex #2"),
+            "{initial}"
+        );
+        assert!(!initial.contains("private") && !initial.contains("待批准"));
+        m.observe(Ok(snapshot(&[
+            ("private-b", "running", false),
+            ("private-a", "awaiting_input", false),
+        ])));
+        let changed = display(&mut m);
+        assert!(
+            changed.contains("待处理　Codex #1") && changed.contains("运行中　Codex #2"),
+            "{changed}"
+        );
+        m.observe(Ok(snapshot(&[("private-a", "running", false)])));
+        m.observe(Ok(snapshot(&[
+            ("private-c", "running", false),
+            ("private-b", "awaiting_input", false),
+        ])));
+        let final_view = display(&mut m);
+        assert!(
+            final_view.contains("待处理　Codex #2") && final_view.contains("运行中　Codex #3"),
+            "{final_view}"
+        );
+        assert!(!final_view.contains("private") && !final_view.contains("Codex #1"));
+    }
+
+    #[test]
+    fn a_running_turn_with_a_nonblocking_question_has_one_row_and_one_notice() {
+        let mut m = Monitor::default();
+        m.observe(Ok(snapshot(&[("a", "running", false)])));
+        assert!(m.observe(Ok(snapshot(&[("a", "running", true)]))));
+        let labels = display(&mut m);
+        assert!(labels.contains("运行 1 · 新完成 0 · 待回答 1"), "{labels}");
+        assert!(labels.contains("待回答 · 运行中　Codex #1"));
+        assert_eq!(labels.matches("Codex #1").count(), 1);
+        assert!(!m.observe(Ok(snapshot(&[("a", "idle", true)]))));
+        let after = display(&mut m);
+        assert!(after.contains("运行 0 · 新完成 0 · 待回答 1"));
+        assert!(after.contains("待回答　Codex #1"));
+        assert!(!m.observe(Ok(snapshot(&[("a", "running", true)]))));
+        assert!(!m.observe(Ok(snapshot(&[("a", "running", false)]))));
+        assert_eq!(m.pet_label(), None);
+    }
+
+    #[test]
+    fn a_verified_empty_list_and_a_lost_connection_have_distinct_messages() {
+        let mut m = Monitor::default();
+        assert_eq!(m.status(), "未连接");
+        m.observe(Ok(snapshot(&[])));
+        let empty = display(&mut m);
+        assert!(empty.contains("已连接 · 暂无活跃会话"), "{empty}");
+        assert!(empty.contains("仅显示本机 Verre 提供的根会话"));
+        m.observe(Ok(snapshot(&[("a", "running", false)])));
+        assert!(display(&mut m).contains("Codex #1"));
+        m.observe(Err(Fault::Offline));
+        let lost = display(&mut m);
+        assert!(lost.contains("连接已断开") && lost.contains("当前状态未知"));
+        assert!(!lost.contains("暂无活跃会话") && !lost.contains("Codex #1"));
+        m.observe(Ok(Event::Completed));
+        m.observe(Ok(snapshot(&[])));
+        assert!(display(&mut m).contains("新完成 1"));
     }
 
     #[test]
