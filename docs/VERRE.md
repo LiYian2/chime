@@ -63,4 +63,4 @@ CHIME_VERRE_TEST_BIN=/path/to/verre/target/debug/verre \
   cargo test --locked -p chime-desktop --bin chime-desktop upstream_verre_empty -- --ignored
 ```
 
-测试清空子进程环境，指定临时 `HOME`、`VERRE_HOME` 和动态回环端口。它在进程内用启动链接授权，确认可读取空白活动摘要，然后停止这个临时服务，确认断线不会被误算为新完成。日常运行的 Verre 无需退出。事件计数另由上面的受控数据验证。
+测试清空子进程环境，指定临时 `HOME`、`VERRE_HOME` 和动态回环端口。它在进程内用启动链接授权，确认可读取空白活动摘要。停止该测试服务后，使用同一目录和端口启动第二个实例，检查原 Chime 接收器能否自行恢复。重连不读取第二个启动链接，断线不计为新完成。日常使用的 Verre 无需退出。事件计数另由上面的受控数据验证。

@@ -462,20 +462,23 @@ fn with_empty_verre(grant: Option<&std::path::Path>) {
     assert!(cli.is_absolute() && cli.is_file());
     let dir = auth::private_test_dir();
     let chime = auth::private_test_dir();
-    let mut peer = Peer(
-        Command::new(cli)
-            .env_clear()
-            .current_dir(dir.path())
-            .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
-            .env("VERRE_HOME", dir.path().join("sandbox"))
-            .args(["serve", "--port", "0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start private Verre peer"),
-    );
+    let start = |port: u16| {
+        Peer(
+            Command::new(&cli)
+                .env_clear()
+                .current_dir(dir.path())
+                .env("HOME", dir.path())
+                .env("TMPDIR", dir.path())
+                .env("VERRE_HOME", dir.path().join("sandbox"))
+                .args(["serve", "--port", &port.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start private Verre peer"),
+        )
+    };
+    let mut peer = start(0);
     let output = peer.0.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     let read = thread::spawn(move || {
@@ -488,6 +491,7 @@ fn with_empty_verre(grant: Option<&std::path::Path>) {
         .expect("no local Verre URL");
     read.join().unwrap();
     assert!(url.starts_with("http://127.0.0.1:") && url.contains("/#token="));
+    let port = Access::parse(&url).unwrap().port();
     let mut client = Monitor::default();
     let (tx, rx) = mpsc::channel();
     client.connect(
@@ -520,5 +524,17 @@ fn with_empty_verre(grant: Option<&std::path::Path>) {
     assert!(client.summary().is_none());
     assert_eq!(client.pet_label().as_deref(), Some("Verre 断连"));
     assert_eq!(client.completed, 0);
+    // Handoff from the CLI to another instance on the same home and port.
+    // Keep the original Chime client alive and never read the second URL.
+    let _replacement = start(port);
+    let until = Instant::now() + Duration::from_secs(12);
+    while client.summary().is_none() {
+        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .expect("Verre did not reconnect");
+        assert!(!client.poll(chime.path()));
+    }
+    assert_eq!(client.status(), "已连接 · 暂无活跃会话");
+    assert_eq!(client.completed, 0);
+    assert!(auth::load(chime.path()).unwrap().is_none());
     client.disconnect(chime.path());
 }
