@@ -20,6 +20,8 @@
 3. 按 [Codex 审核说明](https://developers.openai.com/codex/hooks/#review-and-trust-hooks) 在 `/hooks` 或桌面端的 Hooks 设置中逐项确认命令和路径，信任你认可的命令。修改配置后需重新核对。不同的 Codex 配置目录各自生效。
 4. 新开一轮简短任务，检查 Chime 是否显示「已收到 Hooks」。已有会话不会回放。某个客户端未发送事件时，这个客户端的状态可能缺失。
 
+在 Codex CLI 0.180.0 中，输入 `/hooks` 后按方向键选事件，按回车看详情。检查来源是自己的 `~/.codex/hooks.json`，命令只运行安装好的 Chime 并以 `--codex-hook` 结尾。审核未信任项时，按当前界面的提示确认。若已显示 `Trust Trusted` 且勾选了 `[x]`，这项已经启用，此时空格或回车会切换开关。按 Esc 返回。七项是 `UserPromptSubmit`、`PermissionRequest`、`PreToolUse`、`PostToolUse`、`Stop`、`Interrupt` 和 `SessionEnd`。也可从 Codex 桌面端「设置 → Hooks」审核。无需重启已在接收的 Chime。
+
 Chime 只尝试当前用户的 `$CODEX_HOME/app-server-control/app-server-control.sock`。使用其他本地 Unix 套接字的开发者可以在启动 Chime 前设置 `CHIME_CODEX_SOCKET`。只发送初始化握手，处理 `thread/status/changed`。不会列出历史会话、读取转录、订阅具体对话、代答或发起审批。
 
 ## 本机隐私与停用

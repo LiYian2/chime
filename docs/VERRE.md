@@ -5,9 +5,20 @@ Chime 支持 Verre 0.8.7、0.8.8 和 0.8.10 的协议版本 1。默认关闭，�
 ## 连接与退出
 
 1. 确认本机 Verre 正在运行。打开 Chime 的「设置 → Verre · 本机状态 → 连接 Verre」。
-2. 在密码框粘贴自己信任的 [Verre 本机启动链接](https://github.com/EveningStudy/verre/blob/v0.8.7/docs/API.md#L5-L25)。例如 `verre serve` 启动时打印的链接含 `/#token=`。也可粘贴已获授权的本机会话值，后者仅用于默认端口 47600。只有桌面窗口、拿不到链接或本机会话时，请保持关闭。远程配对码不能用于本机接口。
+2. 在密码框粘贴自己信任的 [Verre 本机启动链接](https://github.com/EveningStudy/verre/blob/v0.8.10/docs/API.md#L5-L25)。例如 `verre serve` 启动时打印的链接含 `/#token=`。也可粘贴已获授权的本机会话值，后者仅用于默认端口 47600。只有桌面窗口时请看下文。远程配对码不能用于本机接口。
 3. 选择「只读连接」。默认只在本次运行使用。macOS 和 Linux 可选「记住授权」，下次启动时重连。不要向其他人发送启动链接或会话值，也不要贴入 CLI、日志或问题报告。
 4. 「断开并忘记」会停止连接，清空本机计数并删除 Chime 保存的授权。它不会替你修改 Verre 的服务端设置或吊销其他会话。
+
+### 只装了 Verre 桌面版
+
+在 0.8.10 中，[桌面端](https://github.com/EveningStudy/verre/blob/v0.8.10/apps/desktop/src-tauri/src/core.rs#L51-L64)自己启动本地服务并取得启动链接，界面没有找到另行导出的按钮。「远程访问」中的配对链接供其他设备使用，[本机请求会被拒绝](https://github.com/EveningStudy/verre/blob/v0.8.10/crates/verre-core/src/server/auth.rs#L926-L946)。只有在 Chime 中查看 Verre 的本机会话状态时才需要此授权，单独使用 Codex Hooks 可跳过。
+
+若平时用桌面版，可在空闲时用[同版官方 CLI](https://github.com/EveningStudy/verre/releases/tag/v0.8.10)完成一次本机连接。先确认当前用户、Verre 数据目录和端口与桌面版一致。默认目录为 `~/.verre`。同一[数据目录同时只能由一个实例占用](https://github.com/EveningStudy/verre/blob/v0.8.10/crates/verre-core/src/home.rs#L960-L967)。
+
+1. 等 Verre 中的任务结束，再完全退出 Verre。在 Mac 上可按 ⌘Q。Chime 保持运行。
+2. 暂停剪贴板历史，在私有终端运行 `verre serve --port 47600`，按实际 CLI 路径与本机端口调整。[终端打印的本机链接](https://github.com/EveningStudy/verre/blob/v0.8.10/crates/verre-cli/src/main.rs#L75-L103)可授予完整本机权限。只粘贴到 Chime，勿分享、截图或交给脚本记录。
+3. 依照上面的步骤连接。勾选「记住授权」才会在下次启动 Chime 时自动恢复，请根据下文的本机存储方式决定。
+4. Chime 显示「已连接」后，在该终端按 Control+C 停掉临时服务，清除复制的链接，重新打开原来的 Verre。Chime 会重试连接。使用同目录同端口时，[已签发的本机会话会保留](https://github.com/EveningStudy/verre/blob/v0.8.10/crates/verre-core/src/home.rs#L493-L510)。若端口已变更或授权失效，重新取得对应的本机链接再连接。
 
 ## 计数怎么读
 
