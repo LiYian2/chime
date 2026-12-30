@@ -178,30 +178,46 @@ def read_status(path, catalog):
 
 
 class Rotation(Desktop):
-    def _notify(self, version, deadline):
+    def _notify(self, deadline):
         # A prior receipt also survives a user acknowledging or deleting the
         # reminder. Restarts and repeated crossings must not create another.
-        day = datetime.fromtimestamp(now_ms() / 1000, SHANGHAI).date().isoformat()
-        key = "all-negative-" + day
-        audit = self._call(
-            "audit.list",
-            {"actor": ACTOR, "action": "reminder.add", "request_id": key, "limit": 1},
-        )
-        if audit["result"]:
-            return True
         current = now_ms()
-        if current >= deadline:
-            raise WatchError(409, "榜单已过期，请等待刷新。")
-        receipt = self._call(
-            "reminder.add",
-            {
-                "title": "主档前十现价均低于目标价，请查看研究库",
-                "due_ms": current + 10000,
-            },
-            actor=ACTOR,
-            request_id=key,
-            if_version=version,
-        )
+        day = datetime.fromtimestamp(current / 1000, SHANGHAI).date().isoformat()
+        key = "all-negative-" + day
+        query = {
+            "actor": ACTOR,
+            "action": "reminder.add",
+            "request_id": key,
+            "limit": 1,
+        }
+        params = {
+            "title": "主档前十现价均低于目标价，请查看研究库",
+            # Chime rejects a due time in the past at execution, even when
+            # this request waited in the desktop queue past quote expiry.
+            "due_ms": min(current + 10000, deadline),
+        }
+        # A peer edit can advance the workspace after reconciliation. Retry
+        # only the same notification, never replay a stale ranking.
+        for attempt in range(2):
+            if self._call("audit.list", query)["result"]:
+                return True
+            version = self._ready()
+            if version is None:
+                return False
+            if now_ms() >= params["due_ms"]:
+                raise WatchError(409, "榜单已过期，请等待刷新。")
+            try:
+                receipt = self._call(
+                    "reminder.add",
+                    params,
+                    actor=ACTOR,
+                    request_id=key,
+                    if_version=version,
+                )
+                break
+            except WatchError as exc:
+                if attempt or exc.status != 409:
+                    raise
         if not receipt.get("audit_id"):
             raise WatchError(503, "未取得提醒回执。")
         return True
@@ -244,9 +260,9 @@ class Rotation(Desktop):
             reported = result["ids"] + result["skipped"]
             if sorted(reported) != sorted(r["id"] for r in board.rules):
                 raise WatchError(503, "自动榜回执不匹配。")
-            reminded = board.all_negative and self._notify(
-                reply["version"], board.deadline_ms
-            )
+            reminded = board.all_negative and self._notify(board.deadline_ms)
+            if board.all_negative and not reminded:
+                return {"state": "paused"}
             return {
                 "state": outcome(board),
                 "head": board.head,

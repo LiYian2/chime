@@ -192,6 +192,8 @@ systemctl --user status chime-monitor.service chime-research-top.service --no-pa
 
 主机执行 `price.sessions` 检查市场时段，按每批最多 50 个代码向行情源取价。休市期间只检查日历。提交前复核研究版本、行情有效期和工作区版本。真正变更才记录 `research-top10` 的 `price.reconcile`。全负提醒使用普通的 `reminder.add`，由桌面显示，桌面未运行时等下次打开核对。查看最近的轮换可用 `chime-desktop cli audit.list '{"actor":"research-top10","limit":10}'`。
 
+如果在退出自动档和新增提醒之间发生同步写入，主机会核对当天的回执、盯盘开关和工作区版本，只重试一次。已出现的提醒在确认或删除后也不会因再次全负而重建。行情过期或持续冲突时等下一次有效排名，不拿旧榜补发。
+
 执行 `systemctl --user disable --now chime-research-top.service` 可以停止自动换榜，已有档位保留原状态。要同时暂停本机的行情检查，在 Chime 里选择“暂停盯盘”。另一台已同步的电脑仍可独立查询。
 
 | 主机命令 | 作用 |

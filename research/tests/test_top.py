@@ -36,11 +36,34 @@ elif action=="price.quote":
     assert prices, "A closed calendar must not query quotes"
     if (p/'cross-close').exists():
         (p/'mainland').write_text('closing')
+    deadline=now+80000
+    if (p/'slow-queue').exists():
+        deadline=now+1500
+        (p/'slow-queue').write_text(str(deadline))
     result=[dict(symbol=('hk' if len(s)==5 else 'sz')+s,source="tencent",
-                 currency='HKD' if len(s)==5 else 'CNY',at_ms=now,valid_until_ms=now+80000,
+                 currency='HKD' if len(s)==5 else 'CNY',at_ms=now,valid_until_ms=deadline,
                  price=prices[s],state="live",fresh=True) for s in req["params"]["codes"] if s in prices]
 else:
     assert binary and Path(sys.argv[2])==p/'trial'
+    if action=="price.list" and (p/'paused').exists():
+        answer=subprocess.check_output([binary,*sys.argv[1:]],input=raw)
+        reply=json.loads(answer)
+        reply["monitor"]["state"]="paused"
+        print(json.dumps(reply))
+        sys.exit(0)
+    if action=="price.reconcile" and (p/'pause-at-roll').exists():
+        (p/'paused').touch()
+    if action=="reminder.add" and (p/'peer-edit').exists():
+        (p/'peer-edit').unlink()
+        peer=dict(action="todo.add",actor="other-device",params={"title":"同步笔记"})
+        subprocess.run([binary,*sys.argv[1:]],input=json.dumps(peer).encode(),
+                       stdout=subprocess.DEVNULL,check=True)
+        if (p/'pause-at-peer-edit').exists():
+            (p/'paused').touch()
+    elif action=="reminder.add" and (p/'slow-queue').exists():
+        deadline=int((p/'slow-queue').read_text())
+        time.sleep(max(0, (deadline-now+25)/1000))
+        (p/'slow-queue').rename(p/'after-expiry')
     out=subprocess.run([binary,*sys.argv[1:]],input=raw)
     sys.exit(out.returncode)
 print(json.dumps(dict(action=action,ok=True,changed=False,result=result)))
@@ -66,7 +89,7 @@ class Host(unittest.TestCase):
         self.prices = {f"{n:06d}": 9 + n / 4 for n in range(1, 13)}
         self.data.write_text(json.dumps(self.prices))
 
-    def command(self, op, *args):
+    def command(self, op, *args, expected_exit=0):
         proc = subprocess.run(
             [
                 sys.executable,
@@ -84,8 +107,8 @@ class Host(unittest.TestCase):
             check=False,
             timeout=15,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode()[-450:])
-        return json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, expected_exit, proc.stderr.decode()[-450:])
+        return json.loads(proc.stderr if expected_exit else proc.stdout)
 
 
 class Preview(Host):
@@ -127,7 +150,7 @@ class Rotation(Host):
         )
         return json.loads(out.stdout)["result"]
 
-    def tick(self):
+    def tick(self, *, expected_exit=0):
         self.data.write_text(json.dumps(self.prices))
         return self.command(
             "top-serve",
@@ -138,6 +161,7 @@ class Rotation(Host):
             "--once",
             "--status",
             self.status,
+            expected_exit=expected_exit,
         )
 
     def selected(self):
@@ -211,6 +235,65 @@ class Rotation(Host):
         )
         self.assertEqual(len(records), 1)
         self.assertEqual(self.desk("price.get", {"id": "manual"}), before)
+
+    def test_peer_edit_during_all_negative_transition_preserves_one_notice(self):
+        self.desk(
+            "price.add",
+            {
+                "id": "manual",
+                "code": "600036",
+                "target_price": 8,
+                "direction": "buy_below",
+            },
+        )
+        manual = self.desk("price.get", {"id": "manual"})
+        self.assertEqual(self.tick()["selected"], 10)
+        self.prices = dict.fromkeys(self.prices, 7.25)
+        (self.root / "peer-edit").touch()
+        first = self.tick()
+        self.assertEqual((first["state"], first["reminded"]), ("all_negative", True))
+        self.assertEqual(self.selected(), [])
+        self.assertEqual(self.desk("todo.list")[0]["title"], "同步笔记")
+        (notice,) = self.desk("reminder.list")
+        self.assertIn("研究库", notice["title"])
+        self.assertTrue(self.tick()["reminded"])
+        self.desk("reminder.delete", {"id": notice["id"]})
+        self.prices = dict.fromkeys(self.prices, 10)
+        self.assertEqual(self.tick()["selected"], 10)
+        self.prices = dict.fromkeys(self.prices, 9.5)
+        self.assertTrue(self.tick()["reminded"])
+        self.assertEqual(self.desk("reminder.list"), [])
+        records = self.desk(
+            "audit.list", {"actor": "research-top10", "action": "reminder.add"}
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(self.desk("price.get", {"id": "manual"}), manual)
+
+    def test_desktop_pause_blocks_both_initial_and_retried_notice(self):
+        self.prices = dict.fromkeys(self.prices, 7.25)
+        for stage in ("pause-at-peer-edit", "pause-at-roll"):
+            with self.subTest(stage=stage):
+                if stage == "pause-at-peer-edit":
+                    (self.root / "peer-edit").touch()
+                (self.root / stage).touch()
+                status = self.tick()
+                (self.root / stage).unlink()
+                (self.root / "paused").unlink()
+                self.assertEqual(status["state"], "paused")
+                self.assertEqual(self.desk("reminder.list"), [])
+        self.assertTrue(self.tick()["reminded"])
+        self.assertEqual(len(self.desk("reminder.list")), 1)
+
+    def test_retry_queued_until_after_quote_expiry_never_submits_a_stale_notice(self):
+        self.prices = dict.fromkeys(self.prices, 7.25)
+        (self.root / "peer-edit").touch()
+        (self.root / "slow-queue").touch()
+        self.assertIn("error", self.tick(expected_exit=1))
+        self.assertTrue((self.root / "after-expiry").exists())
+        self.assertEqual(self.desk("reminder.list", {"include_history": True}), [])
+        self.assertEqual(self.desk("audit.list", {"action": "reminder.add"}), [])
+        self.assertTrue(self.tick()["reminded"])
+        self.assertEqual(len(self.desk("reminder.list")), 1)
 
     def test_missing_or_closed_feed_leaves_the_last_valid_set_untouched(self):
         self.assertEqual(self.tick()["state"], "ranked")
