@@ -46,7 +46,10 @@ def sessions(binary):
             or reply["changed"] is not False
             or set(markets) != MARKETS
             or abs(result["checked_at_ms"] - current) > 10000
-            or not all(type(s["continuous"]) is bool for s in markets.values())
+            or not all(
+                type(s["open"]) is bool and type(s["continuous"]) is bool
+                for s in markets.values()
+            )
         ):
             raise ValueError
         starts = [
@@ -54,9 +57,13 @@ def sessions(binary):
             for s in markets.values()
             if type(s.get("next_open_ms")) is int and s["next_open_ms"] > current
         ]
-        return {m for m, v in markets.items() if v["continuous"]}, min(
-            starts, default=None
+        opened = {m for m, v in markets.items() if v["continuous"]}
+        # The closing auction and final print still belong to existing watches.
+        # Replacing them with a Hong Kong-only list would miss that last trade.
+        settling = any(
+            s["open"] and not s["continuous"] for m, s in markets.items() if m != "XHKG"
         )
+        return opened, min(starts, default=None), settling
     except (
         OSError,
         subprocess.SubprocessError,
@@ -76,10 +83,15 @@ def outcome(board):
 
 async def preview(catalog, binary):
     feed = QuoteFeed(catalog, binary)
-    opened, start = await asyncio.to_thread(sessions, binary)
+    opened, start, settling = await asyncio.to_thread(sessions, binary)
+    if settling:
+        return {"state": "settling", "top": []}
     if not opened:
         return {"state": "closed", "next_open_ms": start, "top": []}
     board = await scan(catalog, feed, opened)
+    _, _, settling = await asyncio.to_thread(sessions, binary)
+    if settling:
+        return {"state": "settling", "top": []}
     return {
         "state": outcome(board),
         "eligible": board.eligible,
@@ -124,7 +136,7 @@ def read_status(path, catalog):
             "checked_at_ms": checked,
             "next_check_ms": next_check,
         }
-        if state in ("degraded", "closed", "paused", "error"):
+        if state in ("degraded", "closed", "settling", "paused", "error"):
             return summary
         if state not in ("ranked", "all_negative"):
             return unavailable
@@ -247,12 +259,18 @@ class Rotation(Desktop):
 
     async def cycle(self, feed):
         binary, _ = self._paths()
-        markets, opening = await asyncio.to_thread(sessions, binary)
+        markets, opening, settling = await asyncio.to_thread(sessions, binary)
+        if settling:
+            return {"state": "settling"}
         if not markets:
             return {"state": "closed", "next_open_ms": opening}
         if self._ready() is None:
             return {"state": "paused"}
         board = await scan(self.catalog, feed, markets)
+        # A batch started during continuous trading can finish in the auction.
+        _, _, settling = await asyncio.to_thread(sessions, binary)
+        if settling:
+            return {"state": "settling"}
         if board.degraded:
             return {
                 "state": "degraded",

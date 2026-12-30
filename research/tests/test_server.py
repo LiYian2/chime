@@ -135,6 +135,12 @@ print(json.dumps(dict(ok=True,action='price.quote',changed=False,checked_at_ms=t
         self.assertEqual(quotes["XSHE.000001"]["state"], "live")
         self.assertNotIn("13.70", str(data))
         self.assertEqual(self.catalog.feed(), before)
+        status.write_text(json.dumps(dict(summary, state="settling")))
+        closing = await (await get(first)).json()
+        self.assertEqual(
+            closing["top"],
+            {"state": "settling", "checked_at_ms": now, "next_check_ms": now + 60000},
+        )
         for invalid in (
             {"head": 1},
             {"state": "arbitrary"},

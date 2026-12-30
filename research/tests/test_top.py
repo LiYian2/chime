@@ -27,10 +27,17 @@ now=time.time_ns()//1_000_000
 if action=="price.sessions":
     markets={m:dict(continuous=bool(prices),open=bool(prices),next_open_ms=now+86400000)
              for m in ['XSHG','XSHE','XBSE','XHKG']}
+    if (p/'mainland').exists():
+        closing=(p/'mainland').read_text()=='closing'
+        for m in ('XSHG','XSHE','XBSE'):
+            markets[m].update(continuous=False,open=closing)
     result=dict(checked_at_ms=now,markets=markets)
 elif action=="price.quote":
     assert prices, "A closed calendar must not query quotes"
-    result=[dict(symbol='sz'+s,source="tencent",currency="CNY",at_ms=now,valid_until_ms=now+80000,
+    if (p/'cross-close').exists():
+        (p/'mainland').write_text('closing')
+    result=[dict(symbol=('hk' if len(s)==5 else 'sz')+s,source="tencent",
+                 currency='HKD' if len(s)==5 else 'CNY',at_ms=now,valid_until_ms=now+80000,
                  price=prices[s],state="live",fresh=True) for s in req["params"]["codes"] if s in prices]
 else:
     assert binary and Path(sys.argv[2])==p/'trial'
@@ -217,3 +224,51 @@ class Rotation(Host):
         self.assertEqual(self.desk("price.list"), before)
         self.assertEqual(len(self.desk("audit.list")), 1)
         self.assertEqual(self.desk("reminder.list"), [])
+
+    def test_keep_mainland_watches_through_the_final_trade_before_hk_only_rotation(
+        self,
+    ):
+        hong_kong = [f"{n:05d}" for n in range(501, 511)]
+        rows = []
+        for code in hong_kong:
+            rev, origin, docs = example(code, amount="10.00")
+            rev.update(market="XHKG", currency="HKD")
+            rows.append((rev, origin))
+        plan = self.catalog.publish(rows, docs, actor="test")
+        self.catalog.publish(rows, docs, actor="test", confirm=plan["plan"])
+        self.prices.update(dict.fromkeys(hong_kong, 13.0))
+        self.assertEqual(self.tick()["selected"], 10)
+        self.assertEqual(self.selected(), [f"{n:06d}" for n in range(1, 11)])
+        before = self.desk("price.list")
+
+        # 14:57 through 15:00:44. A Hong Kong-only board would be all negative.
+        mainland = self.root / "mainland"
+        mainland.write_text("closing")
+        self.prices.update(dict.fromkeys(hong_kong, 8.0))
+        status = self.tick()
+        self.assertEqual(self.desk("price.list"), before)
+        self.assertEqual(self.desk("reminder.list"), [])
+        self.assertEqual(len(self.desk("audit.list")), 1)
+        self.assertEqual(status["state"], "settling")
+        self.assertNotIn("symbols", status)
+        self.assertEqual(self.command("top-scan"), {"state": "settling", "top": []})
+
+        # The same two session flags apply during lunch or after the final trade.
+        mainland.write_text("closed")
+        self.prices.update(dict.fromkeys(hong_kong, 10.5))
+        self.assertEqual(self.tick()["state"], "ranked")
+        self.assertEqual(self.selected(), hong_kong)
+        self.assertEqual(self.command("top-scan")["state"], "ranked")
+
+    def test_scan_that_crosses_the_start_of_the_closing_auction_never_commits(self):
+        self.assertEqual(self.tick()["selected"], 10)
+        before = self.desk("price.list")
+        # The session changed while waiting for a 14:56:59 quote batch.
+        (self.root / "cross-close").touch()
+        self.prices = dict.fromkeys(self.prices, 8.0)
+        self.assertEqual(self.tick()["state"], "settling")
+        self.assertEqual(self.desk("price.list"), before)
+        self.assertEqual(self.desk("reminder.list"), [])
+        self.assertEqual(len(self.desk("audit.list")), 1)
+        (self.root / "mainland").unlink()
+        self.assertEqual(self.command("top-scan"), {"state": "settling", "top": []})

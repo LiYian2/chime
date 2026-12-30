@@ -540,6 +540,7 @@ def ranking_board(browser, width):
         page = ctx.new_page()
         page.set_default_timeout(3500)
         page.on("pageerror", lambda err: feed.errors.append(str(err)))
+        page.clock.install()
         page.goto(ORIGIN)
         status = page.locator("#top-board")
         expect(status).to_contain_text("前十全负", timeout=2500)
@@ -571,6 +572,16 @@ def ranking_board(browser, width):
         assert not page.evaluate(
             "Object.values(localStorage).join().includes('all_negative')"
         )
+        # A board held open across the closing auction must not keep showing
+        # the previous ten as if they were still a fresh ranking.
+        status.click()
+        expect(panel.locator(".top-row")).to_have_count(10)
+        feed.board = {"state": "settling"}
+        page.clock.fast_forward(20000)
+        expect(status).to_contain_text("内地收盘核对")
+        expect(status).to_be_disabled()
+        expect(panel).not_to_be_visible()
+        assert not feed.additions and not feed.errors, feed.errors
         ctx.set_offline(True)
         expect(status).to_be_hidden()
         print("top ten and pinning", width, "OK", flush=True)

@@ -214,6 +214,7 @@ function visibleSymbols() {
 }
 
 const boardStates = {
+  settling: "内地收盘核对 · 暂不换榜",
   all_negative: "前十全负 · 仅提醒", closed: "休市 · 等待开市", degraded: "有效报价不足 · 暂不换榜",
   paused: "盯盘已暂停", error: "核对失败 · 等待重试", unavailable: "暂时不可用", changed: "请同步研究库",
 };
@@ -235,6 +236,7 @@ function setBoard(data) {
     boardStates[board.state] || boardStates.unavailable;
   const label = board.symbols ? "自动前十" : "自动榜";
   button.disabled = !board.symbols?.length;
+  if (button.disabled) boardDialog?.close();
   button.classList.toggle("negative", board.state === "all_negative");
   button.replaceChildren(el("strong", "", label), el("span", "", status + (button.disabled ? "" : "  ›")));
   button.title = board.checked_at_ms ? timestamp(board.checked_at_ms) + " 北京时间" : status;
