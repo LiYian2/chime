@@ -1,10 +1,13 @@
 //! Only the two latest verified daily closes per watched symbol. This file
 //! never enters the journal. Missing prices or calendar years fail closed.
-use super::{Calendar, Quote};
-use crate::exchange::shanghai;
+use super::{Calendar, Quote, Workspace};
+use crate::{
+    calendar::{DAY, HOUR},
+    exchange::shanghai,
+};
 use chrono::NaiveDate;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -13,11 +16,12 @@ pub(super) struct Closes {
     path: Option<PathBuf>,
     prices: BTreeMap<String, BTreeMap<String, f64>>,
     dirty: bool,
+    prune_at: Option<i64>,
 }
 
 impl Closes {
-    pub(super) fn has_data(&self) -> bool {
-        !self.prices.is_empty()
+    pub(super) fn needs_prune(&self, now: i64) -> bool {
+        self.prune_at.is_some_and(|deadline| now >= deadline)
     }
     pub(super) fn load(dir: &Path) -> Self {
         let path = dir.join("market-state.json");
@@ -28,13 +32,63 @@ impl Closes {
         Self {
             path: Some(path),
             prices,
-            dirty: false,
+            ..Self::default()
         }
     }
-    pub(super) fn retain(&mut self, symbols: &[String]) {
+    pub(super) fn retain(
+        &mut self,
+        workspace: &Workspace,
+        active: &[String],
+        cal: Option<&Calendar>,
+        now: i64,
+    ) {
+        self.prune_at = None;
+        if self.prices.is_empty() {
+            return;
+        }
+        // A Hong Kong-only rotation or an empty list may immediately follow
+        // the mainland closing print. Keep it available for a returning rule.
+        let mut dormant = BTreeSet::new();
+        for rule in &workspace.alerts {
+            if rule.auto_selected != Some(false)
+                || !rule.enabled_at(now)
+                || !self.prices.contains_key(&rule.market_symbol)
+            {
+                continue;
+            }
+            dormant.insert(rule.market_symbol.as_str());
+            if let Some(end) = rule.expires_at_ms {
+                self.prune_at = Some(self.prune_at.map_or(end, |t| t.min(end)));
+            }
+        }
+        let days = if dormant.is_empty() {
+            None
+        } else {
+            let midnight = now.saturating_add(DAY - now.saturating_add(8 * HOUR).rem_euclid(DAY));
+            self.prune_at = Some(self.prune_at.map_or(midnight, |t| t.min(midnight)));
+            // With an incomplete calendar, never substitute a guessed date.
+            shanghai(now).and_then(|t| {
+                Some((
+                    t.date().to_string(),
+                    cal?.previous_day(t.date())?.to_string(),
+                ))
+            })
+        };
         let old = self.prices.len();
-        self.prices
-            .retain(|symbol, _| symbols.binary_search(symbol).is_ok());
+        self.prices.retain(|symbol, series| {
+            if active.binary_search(symbol).is_ok() {
+                return true;
+            }
+            if !dormant.contains(symbol.as_str()) {
+                return false;
+            }
+            if let Some((today, prior)) = &days {
+                let count = series.len();
+                series.retain(|day, _| day == today || day == prior);
+                self.dirty |= count != series.len();
+            }
+            !series.is_empty()
+        });
         self.dirty |= self.prices.len() != old;
     }
     pub(super) fn remember(&mut self, q: &Quote) {

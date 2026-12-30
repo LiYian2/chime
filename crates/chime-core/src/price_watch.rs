@@ -8,7 +8,9 @@ fn shanghai_day(t: i64) -> i64 {
 }
 
 impl StockAlertRecord {
-    fn enabled_at(&self, now: i64) -> bool {
+    /// A rule can still own a local reference while off the automatic list.
+    /// Use active_at for polling and alerting.
+    pub fn enabled_at(&self, now: i64) -> bool {
         !self.deleted && self.is_enabled && self.expires_at_ms.is_none_or(|t| now < t)
     }
 

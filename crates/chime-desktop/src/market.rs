@@ -574,7 +574,9 @@ impl Market {
         // UI frames are much more frequent than changes to the watch list.
         // Avoid cloning and sorting all symbols while typing or dragging.
         let revision = desk.data().journal.len();
-        if self.known_revision != Some(revision) || self.expires.is_some_and(|t| t <= now) {
+        let revised =
+            self.known_revision != Some(revision) || self.expires.is_some_and(|t| t <= now);
+        if revised {
             let symbols = symbols(desk.data(), now);
             self.known_revision = Some(revision);
             self.expires = desk
@@ -584,9 +586,8 @@ impl Market {
                 .filter(|r| r.active_at(now))
                 .filter_map(|r| r.expires_at_ms)
                 .min();
-            if self.watch != symbols || (self.watch.is_empty() && self.book.closes.has_data()) {
+            if self.watch != symbols {
                 self.watch = symbols;
-                self.book.closes.retain(&self.watch);
                 let (hk, mainland) = self
                     .watch
                     .iter()
@@ -594,15 +595,20 @@ impl Market {
                     .partition(|s| s.starts_with("hk"));
                 self.mainland.set_symbols(mainland, &mut self.missing);
                 self.hong_kong.set_symbols(hk, &mut self.missing);
-                self.error = self
-                    .book
-                    .closes
-                    .save()
-                    .err()
-                    .map(|_| "本机收盘参考未能保存".to_owned());
+                self.error = None;
                 self.checked = None;
                 desk.quotes
                     .retain(|s, _| self.watch.binary_search(s).is_ok());
+            }
+        }
+        // Recheck local references on an ordinary tick. A dormant rule must
+        // never schedule a quote, a wake-up or a premarket request.
+        if revised || self.book.closes.needs_prune(now) {
+            self.book
+                .closes
+                .retain(desk.data(), &self.watch, self.session.as_ref().ok(), now);
+            if self.book.closes.save().is_err() {
+                self.error = Some("本机收盘参考未能保存".into());
             }
         }
         if paused || self.watch.is_empty() {

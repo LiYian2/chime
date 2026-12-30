@@ -613,6 +613,161 @@ fn concurrent_review_survives_an_earlier_normal_copy_and_acknowledgment() {
     assert!(!r.outstanding(t + 11));
 }
 
+fn auto_mainland() -> serde_json::Value {
+    json!({
+        "id":"auto-aa036003-3c87-48dd-b865-73bcf7183831",
+        "code":"510300","market_symbol":"sh510300",
+        "analysis_source":"research:172f9cc6-7770-465a-bff2-4337793b51d1",
+        "direction":"buy_below","target_price":3.95,"buffer_percent":0,"expires_at_ms":null
+    })
+}
+
+fn rotate(desk: &mut Desk, at: i64, rules: serde_json::Value) {
+    desk.save(at, |w, stamp| {
+        prices::write("price.reconcile", json!({"rules":rules}), w, stamp)
+    })
+    .unwrap();
+}
+
+// Replace only the external quote feed. Drive the normal polling, persistence
+// and notification paths, including a second tick to collect the response.
+fn trade(m: &mut Market, d: &mut Desk, q: Quote) -> Option<Delivery> {
+    let mut bg = Background::default();
+    let mut result = None;
+    for now in [q.at_ms, q.at_ms + 1] {
+        let (delivery, _) = m.tick_with(d, &mut bg, Waker::new(|| {}), now, |symbols, _, _| {
+            assert_eq!(symbols, std::slice::from_ref(&q.symbol));
+            let (tx, rx) = mpsc::channel();
+            tx.send(Batch {
+                symbols,
+                result: Ok(vec![q.clone()]),
+            })
+            .unwrap();
+            Ok(rx)
+        });
+        result = result.or(delivery);
+    }
+    result
+}
+
+#[test]
+fn returning_auto_watch_checks_last_close_after_hong_kong_rotation_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::local(root.path().to_owned());
+    let close = at() + 5 * HOUR;
+    let mut d = profile.open(close - MINUTE).unwrap();
+    let mut m = Market::new(&profile.dir);
+    rotate(&mut d, close - MINUTE, json!([auto_mainland()]));
+    assert!(trade(&mut m, &mut d, quote(close, 4.)).is_none());
+    let mut hk = auto_mainland();
+    hk["id"] = json!("auto-aa036003-3c87-48dd-b865-73bcf7183832");
+    hk["code"] = json!("00700");
+    hk["market_symbol"] = json!("hk00700");
+    rotate(&mut d, close + MINUTE, json!([hk]));
+    assert!(trade(&mut m, &mut d, hk_quote(close + MINUTE)).is_none());
+    assert!(!d.quotes.contains_key("sh510300"));
+    drop((d, m));
+
+    let next = at() + DAY;
+    let mut d = profile.open(next).unwrap();
+    let mut m = Market::new(&profile.dir);
+    rotate(&mut d, next - 1, json!([auto_mainland()]));
+    let mut q = quote(next, 3.91);
+    q.previous_close = Some(3.91);
+    let alert = trade(&mut m, &mut d, q).unwrap();
+    assert!(
+        alert.title.contains("核对目标价"),
+        "adjusted prior close needs a warning"
+    );
+}
+
+#[test]
+fn empty_rotation_stops_quotes_but_keeps_friday_close_until_dormant_rule_expires() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::local(root.path().to_owned());
+    let close = at() - 3 * DAY + 5 * HOUR;
+    let day = crate::exchange::shanghai(close).unwrap().date();
+    let mut d = profile.open(close - MINUTE).unwrap();
+    let mut m = Market::new(&profile.dir);
+    let mut auto = auto_mainland();
+    auto["expires_at_ms"] = json!(at() + MINUTE);
+    rotate(&mut d, close - MINUTE, json!([auto]));
+    assert!(trade(&mut m, &mut d, quote(close, 4.)).is_none());
+    rotate(&mut d, close + MINUTE, json!([]));
+    let mut bg = Background::default();
+    for now in [close + MINUTE, at(), at() + MINUTE] {
+        let idle = m.tick_with(&mut d, &mut bg, Waker::new(|| {}), now, |_, _, _| {
+            panic!("retired watches must not fetch quotes")
+        });
+        assert_eq!(idle, (None, None));
+        assert!(d.quotes.is_empty());
+        let expected = (now < at() + MINUTE).then_some(4.);
+        assert_eq!(m.close_on("sh510300", day), expected);
+        assert_eq!(
+            Market::new(&profile.dir).close_on("sh510300", day),
+            expected
+        );
+    }
+}
+
+#[test]
+fn dormant_close_is_discarded_when_no_longer_the_prior_trading_day() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = Profile::local(root.path().to_owned()).open(at()).unwrap();
+    let mut m = Market::new(root.path());
+    let close = at() + 5 * HOUR;
+    let day = crate::exchange::shanghai(close).unwrap().date();
+    rotate(&mut d, close - MINUTE, json!([auto_mainland()]));
+    assert!(trade(&mut m, &mut d, quote(close, 4.)).is_none());
+    rotate(&mut d, close + MINUTE, json!([]));
+    for now in [close + MINUTE, at() + DAY, at() + 2 * DAY] {
+        let idle = m.tick(&mut d, &mut Background::default(), Waker::new(|| {}), now);
+        assert_eq!(idle, (None, None));
+        let expected = (now < at() + 2 * DAY).then_some(4.);
+        assert_eq!(Market::new(root.path()).close_on("sh510300", day), expected);
+    }
+}
+
+#[test]
+fn deleting_a_dormant_rule_releases_only_unshared_closing_references() {
+    let close = at() + 5 * HOUR;
+    let day = crate::exchange::shanghai(close).unwrap().date();
+    for manual in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut d = Profile::local(root.path().to_owned()).open(at()).unwrap();
+        let mut m = Market::new(root.path());
+        if manual {
+            d.save(at(), |w, s| {
+                prices::write(
+                    "price.add",
+                    json!({
+                        "id":"manual", "code":"510300","target_price":3.50,"direction":"buy_below"
+                    }),
+                    w,
+                    s,
+                )
+            })
+            .unwrap();
+        }
+        rotate(&mut d, close - MINUTE, json!([auto_mainland()]));
+        assert!(trade(&mut m, &mut d, quote(close, 4.)).is_none());
+        rotate(&mut d, close + MINUTE, json!([]));
+        let mut bg = Background::default();
+        let mut tick = |d: &mut Desk, now| {
+            m.tick_with(d, &mut bg, Waker::new(|| {}), now, |_, _, _| {
+                panic!("no fresh request after the mainland close")
+            });
+            Market::new(root.path()).close_on("sh510300", day)
+        };
+        assert_eq!(tick(&mut d, close + MINUTE), Some(4.));
+        d.save(close + 2 * MINUTE, |w, s| {
+            prices::write("price.delete", json!({"id":auto_mainland()["id"]}), w, s)
+        })
+        .unwrap();
+        assert_eq!(tick(&mut d, close + 2 * MINUTE), manual.then_some(4.));
+    }
+}
+
 #[test]
 fn an_adjusted_reference_is_compared_only_with_the_last_session_close_after_restart() {
     let root = tempfile::tempdir().unwrap();
