@@ -17,7 +17,7 @@ open target/release/Chime.app
 
 Ubuntu 可在解压目录运行 `bash install-linux.sh`，从源码安装可运行 `bash scripts/install-linux.sh`。然后在应用列表打开 Chime。
 
-升级开发版时，先在两台电脑上退出 Chime，各自备份本机工作区，再一起升级。`chime-desktop --version` 可核对版本。新版本记录的微简报和异常提示可能无法在旧程序中读取。
+升级时，先在两台电脑上退出 Chime，各自备份本机工作区，再一起升级。`chime-desktop --version` 可核对版本。在同步港股和自动档位之前，两端均需升级到 beta.2 或更高版本。Ubuntu 用户可按[后台服务说明](SYNC.md#ubuntu-后台盯盘和同步)设置无桌面盯盘。
 
 初次启动是空白工作区。想先看示例可以单独启动演示，窗口顶部会标注「演示」。它使用临时目录，退出后清理，不连接共享文件，也不申请系统通知权限。
 

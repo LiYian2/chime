@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.1.0-beta.2](https://github.com/LiYian2/chime/releases/tag/v0.1.0-beta.2) · 2026-12-31
+
+### Added
+- An optional Linux research library with versioned targets, report references, revocable browser access, offline reading and separate permission to add selected watches.
+- Four standalone SQLite schemas for the catalog, pairing, watch permissions and import staging.
+- Timestamped Hong Kong quotes, per-level gaps, audited batch additions and an optional rolling list of ten primary targets. An all-negative list produces at most one review reminder per day.
+- A headless quote and sync service with desktop handoff on Ubuntu.
+- Opt-in Codex status through local Hooks and a shared app-server, plus numbered root sessions and Verre 0.8.10 support.
+
+### Fixed
+- Mainland watches stay active through the closing auction and final trade. Verified closing references survive automatic rotation for the next trading day.
+- Concurrent edits no longer cause the all-negative review reminder to be silently lost on the first version conflict.
+
+### Upgrade
+- Back up and update both peers before syncing Hong Kong or automatically selected rules. Older builds may reject these records.
+
 ## [0.1.0-beta.1](https://github.com/LiYian2/chime/releases/tag/v0.1.0-beta.1) · 2026-12-27
 
 ### Added

@@ -8,7 +8,7 @@ Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com
 
 [中文使用指南](docs/USAGE.md) · [盯盘与去重](docs/MARKET.md) · [手机访问](docs/MOBILE.md) · [双机同步](docs/SYNC.md) · [研究库与选档](docs/RESEARCH.md) · [Agent CLI](docs/CLI.md) · [产品规划](docs/PRODUCT.md)
 
-[Download the preview](https://github.com/LiYian2/chime/releases/tag/v0.1.0-beta.1) for Apple silicon, x86-64 Linux or x86-64 Windows. macOS and Ubuntu support the full monitoring and phone workflows. Windows includes the pet, tasks and reminders. This preview leaves automatic quotes, phone access, ntfy and clipboard monitoring off the Windows build.
+[Download v0.1.0-beta.2](https://github.com/LiYian2/chime/releases/tag/v0.1.0-beta.2) for Apple silicon, x86-64 Linux or x86-64 Windows. macOS and Ubuntu support the full monitoring and phone workflows. Windows includes the pet, tasks and reminders. This preview leaves automatic quotes, phone access, ntfy and clipboard monitoring off the Windows build.
 
 | Resume a paper | Review the day |
 | --- | --- |
@@ -27,13 +27,17 @@ Chime is a local-first desktop pet built with Rust and [CPUI](https://github.com
 - **Work on two computers.** [Pair macOS and Ubuntu](docs/SYNC.md) over an existing SSH connection or an optional private relay. Each computer stores a full local copy. Pending changes merge when they reconnect.
 - **Keep Ubuntu running without a desktop.** An optional [systemd user service](docs/SYNC.md#ubuntu-后台盯盘和同步) runs quotes and sync at boot. When the desktop opens, the service gives it control of the workspace. It takes over again when the desktop quits.
 - **Watch a price.** Set multiple targets for mainland Chinese stocks and ETFs or supported HKD counters. Each running desktop [checks timestamped quotes independently](docs/MARKET.md). Online peers coordinate alerts and acknowledgments. If both lose contact, both may notify.
-- **Compare and select targets.** The optional [private research library](docs/RESEARCH.md) shows timestamped quotes and the distance to each level. Paired browsers can read reports and keep offline research copies. Quotes stay in memory. A separately authorized browser can confirm new alerts without changing existing ones. Upgrade both desktops from source before syncing Hong Kong rules. The beta.1 release predates this feature.
-- **Follow a rolling top ten.** The research host can [rank primary levels by signed percentage gap](docs/RESEARCH.md#自动前十), most negative first. When all ten are below target, it clears the automatic selection and sends one daily reminder to review the library. Manual alerts keep running. Both peers need the current source build before enabling this feature.
+- **Compare and select targets.** The optional [private research library](docs/RESEARCH.md) shows timestamped quotes and the distance to each level. Paired browsers can read reports and keep offline research copies. Live quotes stay in memory. A separately authorized browser can confirm new alerts without changing existing ones.
+- **Follow a rolling top ten.** The research host can [rank primary levels by signed percentage gap](docs/RESEARCH.md#自动前十), most negative first. When all ten are below target, it clears the automatic selection and sends one daily reminder to review the library. Manual alerts keep running. Upgrade both peers to beta.2 before enabling automatic selection or syncing Hong Kong rules.
 - **Check in around the close.** Review nearby levels at 09:10 and observed targets and tasks at 15:05 Shanghai time. Add a 14:50 or 14:55 check if needed. Large moves and changes to reference prices flag the target for review.
 - **Continue on a phone.** Enable 手机访问 in Settings and [forward the loopback port](docs/MOBILE.md). The browser companion can add tasks, log progress, reschedule reminders and acknowledge price alerts. Optional [ntfy notifications](docs/PUSH.md) show the category and pending count on a locked phone.
 - **Let a script help.** The [JSON CLI](docs/CLI.md) reads and edits tasks, steps, progress, reminders, HPC plans and price rules. Review changes, including deletions, under 记录 → 修改记录.
 
 Submitted changes are saved automatically to a private local workspace. System notifications are optional and off by default. With them off, Chime shows a small local notification and keeps the item in the panel. If Chime is not running, it checks overdue items at the next launch.
+
+## Research database
+
+The Linux archive includes the optional self-hosted service. All three archives include [standalone SQLite schemas](docs/RESEARCH.md#数据库结构) for the [catalog](research/catalog.sql), [browser access](research/access.sql), [add-only grants](research/rights.sql) and [import format](research/import.sql). Each script creates a separate empty database. The catalog generates a random library ID. Keep your research files, databases, certificates and device credentials outside the checkout.
 
 ## Build and run
 
