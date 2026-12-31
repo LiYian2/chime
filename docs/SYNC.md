@@ -81,7 +81,7 @@ chime-desktop --sync-off
 
 已配对的机器可以用 `chime-desktop --monitor` 在前台运行无界面进程。Linux 和 macOS 均支持该命令。Ubuntu 用以下用户服务常驻。先安装 Chime，在当前账户建立工作区、完成配对，并确保 SSH 在没有交互式终端和图形登录的情况下仍能正常连接。请勿把密码或密钥写进服务文件。
 
-在源码根目录执行。安装路径或数据目录不同，请先按实际位置调整[服务文件](../scripts/chime-monitor.service)。
+在源码根目录或 Linux 预览包解压目录执行。安装路径或数据目录不同，请先按实际位置调整[服务文件](../scripts/chime-monitor.service)。
 
 ```sh
 test -x "$HOME/.local/lib/chime/chime-desktop"

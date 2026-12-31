@@ -64,10 +64,27 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo build --release --locked -p chime-desktop --target ${{ matrix.target }}
 
+      - name: Stage documentation and public schemas
+        shell: bash
+        run: |
+          set -euo pipefail
+          package=dist/${{ matrix.artifact }}
+          mkdir -p "$package"
+          git archive HEAD README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md docs examples/codex-hooks.json |
+            tar -xf - -C "$package"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash research/deploy/copy-runtime.sh "$package"
+          else
+            git archive HEAD research/{catalog,access,rights,import}.sql research/requirements.txt |
+              tar -xf - -C "$package"
+          fi
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            git archive HEAD mobile scripts/chime-monitor.service | tar -xf - -C "$package"
+          fi
+
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p dist/${{ matrix.artifact }}
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             bash scripts/package-macos.sh target/${{ matrix.target }}/release/chime-desktop dist/${{ matrix.artifact }}/Chime.app
           else
@@ -75,18 +92,13 @@ jobs:
             cp scripts/install-linux.sh crates/chime-desktop/assets/pet.png dist/${{ matrix.artifact }}/
           fi
           cp scripts/chime_relay.py scripts/chime_phone.py examples/push_analysis_alert.py dist/${{ matrix.artifact }}/
-          cp README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md dist/${{ matrix.artifact }}/
-          cp -R docs mobile dist/${{ matrix.artifact }}/
           tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "dist/${{ matrix.artifact }}" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/chime-desktop.exe" "dist/${{ matrix.artifact }}/"
-          Copy-Item "README.md","LICENSE","CHANGELOG.md","SECURITY.md","CONTRIBUTING.md" "dist/${{ matrix.artifact }}/"
-          Copy-Item -Recurse "docs" "dist/${{ matrix.artifact }}/"
           Compress-Archive -Path "dist/${{ matrix.artifact }}" -DestinationPath "dist/${{ matrix.artifact }}.zip"
 
       - name: Check packaged version and CLI
@@ -105,22 +117,38 @@ jobs:
             test "$version" = "Chime ${GITHUB_REF_NAME#v}"
           fi
           "$binary" cli help > "$RUNNER_TEMP/chime-cli-help.json"
-          grep -q 'brief.get' "$RUNNER_TEMP/chime-cli-help.json"
+          for action in brief.get price.sessions price.reconcile; do
+            grep -Fq "$action" "$RUNNER_TEMP/chime-cli-help.json"
+          done
+          for schema in catalog access rights import; do
+            test -s "$package/research/$schema.sql"
+          done
+          if find "$package" -type f \( -name '*.sqlite*' -o -name '*.db*' -o -name '*.env' -o -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name 'workspace.json' -o -name 'verre.session' \) -print -quit | grep -q .; then
+            echo 'Refusing to publish private runtime files' >&2
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
     needs: build
     permissions:
       contents: write
+      actions: read
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Require green three-platform CI on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/verify-release-ci.sh
 
       - name: Select release notes
         id: notes
