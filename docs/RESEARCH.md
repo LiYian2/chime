@@ -98,21 +98,37 @@ JSON
 
 草稿可以从当前记录导出。下一期应完整核对研究日期、报价日、档位、报告和失效条件。出现旧版本重放或恢复同日撤回的情况，需要复核后显式传入 `--allow-restore`。完全相同的重导会跳过，其他标的同表修改不会仅因文件摘要改变而产生新版本。新旧报告即使使用同一路径，仍按原始字节的 SHA-256 分开归档。数据库触发器阻止常规 SQL 覆盖历史，具有主机文件控制权的用户仍应保护程序和备份。
 
-批量转换器可以在私有项目里生成 SQLite 输入，保留原表映射。公开仓库只提供通用导入器。输入文件应为 0600，至少包含下列三张表。
+## 数据库结构
 
-```sql
-CREATE TABLE export_rows(seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT UNIQUE, sha256 TEXT NOT NULL);
-CREATE TABLE levels(seq INTEGER, key TEXT, file_id INTEGER, row_num INTEGER, column_name TEXT, price TEXT);
+源码和三个桌面下载包都提供四份可独立执行的 SQLite 建库脚本。主机程序用其中前三份初始化各自的数据库，正常部署无需手动建表。每份脚本只用于一个新文件。所有路径、标的、价位、报告、授权和审计记录均由使用者自行提供或在使用时产生。
+
+| 文件 | 用途 | 初始内容 |
+| --- | --- | --- |
+| [catalog.sql](../research/catalog.sql) | 研究主库。保存证券、发布批次、研究版本、不可变报告和原表定位。12 个触发器阻止更新或删除已发布记录 | 每次新建生成一个随机库标识 |
+| [access.sql](../research/access.sql) | 设备配对、会话摘要和授权审计 | 无设备、无凭据 |
+| [rights.sql](../research/rights.sql) | 记录每次授予或撤回某个会话的新增盯盘权限 | 无授权 |
+| [import.sql](../research/import.sql) | 供私有转换器生成一次导入的中间库。保留原始文件摘要、数据行和目标价列的映射 | 三张空表 |
+
+可在仓库或解压目录中创建一个临时空库，检查数据结构。使用支持 JSON 的 SQLite 3.42 或以上。后续自行建立连接时也应启用外键。
+
+```sh
+umask 077
+scratch="$(mktemp -d)"
+sqlite3 -bail "$scratch/catalog.sqlite3" < research/catalog.sql
+sqlite3 -readonly "$scratch/catalog.sqlite3" 'SELECT count(*) FROM current_levels'
 ```
 
-`seq` 从 1 连续递增。每个 payload 对应上述数组中的一个对象。完整文件指纹按原始字节计算，SQLite 的每档来源按 levels 表校验。主库采用 [catalog.sql](../research/catalog.sql)，可在主机只读查询 `latest`、`target_levels`、`current_levels`。数据库备份保留研究历史和原始资料，设备授权单独存放。恢复研究库时不要回滚设备授权库。
+空库应返回 0。发布后可以查询 `latest` 看各证券的最新版本，查 `target_levels` 看历次档位，查 `current_levels` 只看最新档位。研究日期 `as_of`、主机记录时间 `recorded_at` 和来源文件的修改时间各自独立。实时行情不写进研究主库。
+
+私有转换器写入 `export_rows` 时，`seq` 从 1 连续递增。每个 `payload` 对应上面 JSON 数组中的一个对象。`files` 记录文件的相对路径和原始字节的 SHA-256。`levels` 中的每一档都要对应来源文件、行、列和价格。输入文件权限设为 0600。
+
+数据库文件、报告、原表、证书、主机环境文件和备份应保存在仓库外。恢复研究历史时不要回滚设备授权库。
 
 ## 部署到 Linux 用户服务
 
 选一张专用虚拟网卡、静态私有 IPv4、该网卡的内网段和未占用端口。不要将服务反向代理到公网。下面使用环境变量 `BIND_IP`、`VPN_INTERFACE`、`READ_NETWORK`，按实际网络设置。Linux 需要允许该用户首次将新套接字绑定到指定设备。服务启动会同时约束网卡、监听地址、访问网段和 HTTP Host。
 
-首次安装示例在源码根目录执行。用 `python3` 安装或使用已有的 `cryptography` 以便签发测试所需的站点证书。普通服务运行依赖在 [requirements.txt](../research/requirements.txt)。
+首次安装示例在源码根目录或 Linux 预览包解压目录执行。用 `python3` 安装或使用已有的 `cryptography` 以便签发测试所需的站点证书。普通服务运行依赖在 [requirements.txt](../research/requirements.txt)。复制脚本仅选取运行所需的源码、建表脚本和部署模板。
 
 ```sh
 set -eu
@@ -125,12 +141,12 @@ test ! -e "$base/current"
 test ! -e "$cfg/server.env"
 python3 -m venv "$base/.venv"
 "$base/.venv/bin/python" -m pip install -r research/requirements.txt
-cp -R research "$base/releases/initial/"
+bash research/deploy/copy-runtime.sh "$base/releases/initial"
 ln -s releases/initial "$base/current"
 install -m 0700 research/deploy/chime-research "$HOME/.local/bin/"
 install -m 0600 research/deploy/chime-research.service "$HOME/.config/systemd/user/"
 python3 -B research/issue.py "$BIND_IP" "$cfg/tls"
-printf '%s\n' "BIND_IP=$BIND_IP" "BIND_PORT=8443" "VPN_INTERFACE=$VPN_INTERFACE" \
+printf '%s\n' "BIND_IP=$BIND_IP" "BIND_PORT=${BIND_PORT:-8443}" "VPN_INTERFACE=$VPN_INTERFACE" \
     "READ_NETWORK=$READ_NETWORK" "TLS_DIR=$cfg/tls" > "$cfg/server.env"
 export PATH="$HOME/.local/bin:$PATH"
 ```

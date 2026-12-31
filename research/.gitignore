@@ -17,3 +17,15 @@
 var/
 private/
 artifacts/
+store/
+authority/
+backups/
+tls/
+exports/
+reports/
+data/
+*.md
+*.pdf
+*.jsonl
+*.env*
+*.gz

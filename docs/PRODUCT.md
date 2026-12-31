@@ -13,9 +13,9 @@
 
 ## 当前进度
 
-Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一阶段已完成本机待办、进度记录、提醒、桌宠和托盘入口。第二阶段增加[双机同步](SYNC.md)、HPC 默认模板和 [Agent 接口](CLI.md)。第三阶段增加[行情与价位提醒](MARKET.md)和[手机访问](MOBILE.md)。实际交互和本机文件位置见[使用指南](USAGE.md)。
+Chime 使用 Rust 和 CPUI。第一阶段已完成本机待办、进度记录、提醒、桌宠和托盘入口。第二阶段增加[双机同步](SYNC.md)、HPC 默认模板和 [Agent 接口](CLI.md)。第三阶段增加[行情与价位提醒](MARKET.md)和[手机访问](MOBILE.md)。当前版本还可连接[自建研究库](RESEARCH.md)和[本机 Codex](CODEX.md)。实际交互和本机文件位置见[使用指南](USAGE.md)。
 
-| 场景 | Swift 版 Marionette 参考 | 当前 Chime |
+| 场景 | 早期原型 | 当前 Chime |
 | --- | --- | --- |
 | 桌宠、主面板 | 单击开关面板、菜单栏入口、动画、拖放 | [点桌宠打开面板](../crates/chime-desktop/src/main.rs)，支持拖动、穿透和[菜单栏或托盘](../crates/chime-desktop/src/platform.rs)，可以[切换与暂停本机角色](PETS.md) |
 | 待办、提醒 | 步骤备注、模板、提醒时间、截止时间、延后 | [一行速记](USAGE.md#一行速记)、[本机书签](BOOKMARKS.md)、[任务与逐日历史](../crates/chime-core/src/tasks.rs)、[单次提醒与 HPC](../crates/chime-core/src/reminders.rs)、[本机自动保存](../crates/chime-core/src/local.rs) |
@@ -25,7 +25,7 @@ Chime 使用 Rust + CPUI，与同级 Swift 版 Marionette 各自运行。第一�
 | 暂存、剪贴板 | 多次收集、逐项拖出、文本历史、打码预览与复制原文 | [本机工具](TOOLS.md)支持跨目录暂存、批量交付、内存中的打码历史与复制原文 |
 | 跨设备 | 本机文件 | [通过 SSH 直连或独立中转](SYNC.md)交换待办、步骤、问答、提醒、模板和价位规则。支持离线合并和[修改历史](CLI.md) |
 
-旧版关键代码在同级项目 `MarionetteDeskPet/Sources/Marionette/` 下的 `AppState.swift`、`Pet/PetWindowController.swift`、`Services/VerreMonitorService.swift`、`Services/StockQuoteService.swift` 和 `Views/ShelfPanelView.swift`。Swift 版对照来自源码核查。Chime 已在 macOS 和 Ubuntu 上验证跨机离线重连、提醒接手、公开行情查询及桌面与 CLI 同时读写。手机交互已用浏览器的移动视口测试，仍需真机验证。
+Chime 已在 macOS 和 Ubuntu 上验证跨机离线重连、提醒接手、公开行情查询及桌面与 CLI 同时读写。手机交互已用浏览器的移动视口测试，仍需真机验证。
 
 ## 设计与使用场景
 
