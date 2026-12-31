@@ -87,12 +87,25 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             bash scripts/package-macos.sh target/${{ matrix.target }}/release/chime-desktop dist/${{ matrix.artifact }}/Chime.app
+            # Keep AppleDouble sidecars, extended attributes and local account names out of the archive.
+            tar_flags=(--no-xattrs --no-acls --no-fflags --uid 0 --gid 0 --uname root --gname root)
           else
             cp target/${{ matrix.target }}/release/chime-desktop dist/${{ matrix.artifact }}/
             cp scripts/install-linux.sh crates/chime-desktop/assets/pet.png dist/${{ matrix.artifact }}/
+            tar_flags=(--owner=0 --group=0 --numeric-owner)
           fi
           cp scripts/chime_relay.py scripts/chime_phone.py examples/push_analysis_alert.py dist/${{ matrix.artifact }}/
-          tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
+          archive="dist/${{ matrix.artifact }}.tar.gz"
+          COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -czf "$archive" -C dist ${{ matrix.artifact }}
+          python3 - "$archive" <<'PY'
+          import sys, tarfile
+          with tarfile.open(sys.argv[1]) as archive:
+              for entry in archive:
+                  if (entry.uid or entry.gid or entry.uname not in ("", "root") or entry.gname not in ("", "root")
+                          or any(part.startswith("._") for part in entry.name.split("/"))
+                          or any("xattr" in key.lower() for key in entry.pax_headers)):
+                      sys.exit("Unexpected host metadata in release archive")
+          PY
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
