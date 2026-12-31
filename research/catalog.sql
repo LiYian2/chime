@@ -1,3 +1,8 @@
+-- Versioned research catalog. A fresh random library ID is the only initial row.
+PRAGMA foreign_keys = ON;
+PRAGMA trusted_schema = OFF;
+BEGIN IMMEDIATE;
+
 -- Canonical events are append-only. SQL views expose each level and its
 -- immutable report, even if the same file is rewritten in a later review.
 CREATE TABLE library (
@@ -45,3 +50,33 @@ CREATE VIEW target_levels AS
     FROM revisions r JOIN instruments i ON i.id=r.instrument
     JOIN publications p ON p.id=r.publication, json_each(r.payload,'$.levels') AS l;
 CREATE VIEW current_levels AS SELECT t.* FROM target_levels t JOIN latest c ON c.seq=t.seq;
+
+-- Reject changes to published history.
+CREATE TRIGGER no_UPDATE_library BEFORE UPDATE ON library
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_DELETE_library BEFORE DELETE ON library
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_UPDATE_publications BEFORE UPDATE ON publications
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_DELETE_publications BEFORE DELETE ON publications
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_UPDATE_instruments BEFORE UPDATE ON instruments
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_DELETE_instruments BEFORE DELETE ON instruments
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_UPDATE_revisions BEFORE UPDATE ON revisions
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_DELETE_revisions BEFORE DELETE ON revisions
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_UPDATE_reports BEFORE UPDATE ON reports
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_DELETE_reports BEFORE DELETE ON reports
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_UPDATE_report_links BEFORE UPDATE ON report_links
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER no_DELETE_report_links BEFORE DELETE ON report_links
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+
+PRAGMA application_id = 0x43525331;
+PRAGMA user_version = 1;
+COMMIT;

@@ -1,4 +1,4 @@
-"""Private files and short transactions shared by the two host-side stores."""
+"""Private files and short transactions shared by the host-side stores."""
 
 from __future__ import annotations
 
@@ -50,11 +50,8 @@ class Store:
             else:
                 os.close(fd)
                 with self.connection(initial=True) as db:
-                    db.executescript(
-                        "BEGIN IMMEDIATE;\n"
-                        + schema
-                        + f"\nPRAGMA application_id={app_id}; PRAGMA user_version=1; COMMIT;"
-                    )
+                    # The same standalone SQL initializes published empty databases.
+                    db.executescript(schema)
         with self.connection():
             pass
 

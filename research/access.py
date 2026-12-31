@@ -15,17 +15,7 @@ from .storage import Store
 PAIR_SECONDS = 15 * 60
 SESSION_SECONDS = 180 * 86400
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-SCHEMA = """
-CREATE TABLE devices (
-    device TEXT PRIMARY KEY, label TEXT NOT NULL, created INTEGER NOT NULL,
-    code TEXT UNIQUE, paired INTEGER, token TEXT UNIQUE, expires INTEGER NOT NULL,
-    revoked INTEGER
-) STRICT;
-CREATE TABLE audit (
-    id INTEGER PRIMARY KEY, device TEXT NOT NULL REFERENCES devices(device),
-    event TEXT NOT NULL, at INTEGER NOT NULL
-) STRICT;
-"""
+SCHEMA = Path(__file__).with_suffix(".sql").read_text(encoding="utf-8")
 
 
 def _hash(value):

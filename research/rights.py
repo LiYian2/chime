@@ -2,17 +2,12 @@
 
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from .access import _hash
 from .storage import Store, utc_now
 
-SCHEMA = """
-CREATE TABLE events (
-    id INTEGER PRIMARY KEY, device TEXT NOT NULL, identity TEXT NOT NULL,
-    event TEXT NOT NULL CHECK(event IN ('grant','revoke')), at TEXT NOT NULL
-) STRICT;
-CREATE INDEX by_device ON events(device, id DESC);
-"""
+SCHEMA = Path(__file__).with_suffix(".sql").read_text(encoding="utf-8")
 
 
 def _current(db, device, identity):

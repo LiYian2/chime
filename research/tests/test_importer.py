@@ -88,11 +88,8 @@ class ImportTest(unittest.TestCase):
         path = self.root / "source.sqlite3"
         db = sqlite3.connect(path)
         with db:
-            db.executescript("""
-                CREATE TABLE files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,sha256 TEXT);
-                CREATE TABLE export_rows(seq INTEGER PRIMARY KEY,payload TEXT);
-                CREATE TABLE levels(seq INTEGER,key TEXT,file_id INTEGER,row_num INTEGER,column_name TEXT,price TEXT);
-            """)
+            schema = Path(__file__).resolve().parents[1] / "import.sql"
+            db.executescript(schema.read_text(encoding="utf-8"))
             db.executemany(
                 "INSERT INTO files(path,sha256) VALUES(?,?)",
                 [

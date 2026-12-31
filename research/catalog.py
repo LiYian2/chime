@@ -14,17 +14,6 @@ from uuid import uuid4
 from .storage import Store, private_dir, utc_now
 
 SCHEMA = Path(__file__).with_suffix(".sql").read_text(encoding="utf-8")
-for _table in (
-    "library",
-    "publications",
-    "instruments",
-    "revisions",
-    "reports",
-    "report_links",
-):
-    for _op in ("UPDATE", "DELETE"):
-        SCHEMA += f"""CREATE TRIGGER no_{_op}_{_table} BEFORE {_op} ON {_table}
-              BEGIN SELECT RAISE(ABORT,'append-only'); END;\n"""
 
 
 def encode(value):
